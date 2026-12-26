@@ -1,0 +1,6 @@
+[worldserver]
+
+# AlexieWoW Questie and Playerbots integration
+# QP.1 reports the configuration state on start and reload.
+# Default 0. Set to 1 on the development realm for acceptance testing.
+AWQuestiePlayerbots.Enabled = 0
