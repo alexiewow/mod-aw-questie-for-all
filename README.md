@@ -1,10 +1,14 @@
-# AlexieWoW Questie and Playerbots integration
+# AlexieWoW Questie for All
 
-QP.4 automatically reports actual, supported creature and item quest
-objectives of player-added bots to human members of their party. QP.2's manual GM
-diagnostics remain available. The bridge uses the tested Questie-335
-9.6.0-335 (comms version 5) protocol. It does not change quest progress,
-issue SQL or require a client addon modification.
+QFA.3 automatically reports supported actual quest progress for every
+ready human or headless member of an ordinary party to its human clients.
+No source addon or Playerbots manager is required. Native Questie full-log
+requests trigger targeted server snapshots in addition to ordinary deltas
+and periodic recovery. QP.2's manual GM diagnostics remain available.
+The bridge uses the tested Questie-335 9.6.0-335 (comms version 5) protocol.
+It does not change quest progress, issue SQL or require changes to Questie.
+See the QFA.3 section below for current acceptance and scope; the older
+stage sections record historical behavior where superseded.
 
 ## Build and configuration
 
@@ -20,16 +24,12 @@ AWQuestieForAll.AutoSync = 0
 ```
 
 Enable both on Bloodworks only. For manual diagnostics, enable only the
-master switch. The core addon channel and Playerbots must also be enabled.
-The startup/config-reload message identifies QP.4, both effective
-switches and whether the Playerbots API was available at compile time.
-Automatic sync fails closed if the build cannot see PlayerbotMgr.h;
-an explicit error is logged if AutoSync was configured in that build.
-No changes to AzerothCore or Playerbots sources are required. The automatic
-feature uses the Playerbots manager API and therefore requires a compatible
-build with that module present.
+master switch. The core addon channel must also be enabled. QFA.3 no
+longer requires the Playerbots manager API for automatic synchronisation;
+it uses ordinary core party membership and session readiness. No changes
+to the pinned AzerothCore or Playerbots sources are required.
 
-## Automatic synchronisation
+## QP.4 automatic synchronisation (historical baseline)
 
 - Once per roughly one second on the world thread after map updates, read
   current quest slots of online, headless bots managed by an online human
@@ -122,13 +122,12 @@ required) with a human, an AltBot and a ClassBot. The supplied Questie
    without affecting the other bot.
 5. Recheck a single-creature kill quest to guard the accepted QP.3 path.
 
-## QP.4 one-shot diagnosis
+## QP.4 one-shot diagnosis (updated in QFA.3)
 
-With a GM targeting a nearby headless party member, run `.awqp inspect 33`
-(or `.awqp inspect 7` for Kobold Camp Cleanup). One world poll later, the command reports
-recipient session and group membership, headless readiness, the number
-of human Playerbots managers, bot ownership, actual quest status and
-objective eligibility, including objective type, slot, entity ID and
+With a GM targeting a nearby human or headless party member, run
+`.awqp inspect 33` (or `.awqp inspect 7` for Kobold Camp Cleanup).
+One world poll later, the QFA.3 trace reports recipient session status,
+ready/headless party source status, actual quest status and objective eligibility, including objective type, slot, entity ID and
 actual count. If the exact quest qualifies and automatic sync
 is enabled, it queues one genuine snapshot to the requesting GM using
 the same packet builder as automatic sync. It never changes actual quest
@@ -159,8 +158,8 @@ necessary). It runs the QP.2 wire regression, QP.3 state reconciliation,
 QP.4 typed-objective reconciliation and actual addon receive/tooltip-cache
 code using simulated WoW APIs. The QP.4 fixture uses the supplied addon's
 actual Diseased Wolf Pelt database row and verifies both item and wolf
-source tooltip registrations, updates, loss and removal. The second compiles the module against small simulated core/
-Playerbots interfaces (with and without the manager API) and exercises
+source tooltip registrations, updates, loss and removal. The second compiles the module against small simulated
+core interfaces (no Playerbots manager required in QFA.3) and exercises
 party selection, real-counter reads, dispatch, cleanup and refresh.
 
 These tests are not a full AzerothCore build, do not execute the real
@@ -413,3 +412,95 @@ The simulated adapter checks the server state-to-wire mapping even for
 sparse/reordered slots. These are not a native build or live client
 objective-order validation. The optional mixed quest is a candidate
 for live validation, not claimed as tested on Bloodworks.
+
+## QFA.3 party-wide sources and request-driven synchronisation
+
+The current source scope is every ready member of a normal, non-raid,
+non-battleground/non-battlefield party, human or headless (including a
+random bot if actually in that party). Ownership and source addon presence
+are irrelevant to this read-only operation. No own-quest packets, no
+out-of-party or headless-recipient deliveries, no quest mutation. The
+QFA.2 projection and its pinned objective-layout restrictions are unchanged.
+This is not yet the complete AWQ party catalogue or QuestieLog protocol.
+
+Once each world poll (approximately one second), existing reconciliation
+sends initial state, changes and scoped removal. New sources/recipients
+receive their initial supported state without waiting for progress; a
+changed party GUID forces refresh, and the login hook queues a refresh.
+An addon reload need not disconnect: Questie-335's initialisation calls
+`QC_ID_REQUEST_FULL_QUESTLIST` once group membership is detected. The
+standard `questie` prefix, addon language and party/party-leader chat
+hook are observed without changing native traffic. The bounded reader
+recognises the actual b89 comms-v5 message-11 three-field envelope, in
+any field order, and rejects unrelated/malformed packets. No client
+quest progress, target name or arbitrary request data is trusted.
+
+The map/session chat hook only queues the sender GUID in a mutex-protected
+set (maximum 1024 distinct pending requests per world poll); the world
+thread revalidates membership and readiness and reads actual state. A
+request forces full supported snapshots to that requester, bypassing
+change detection, with one forced request refresh per two world polls
+and deferred/coalesced requests during cooldown. Unchanged normal polls
+remain silent. The 30-poll recovery still repairs missed or unsupported
+requests, including queue overflow; no reliable delivery acknowledgement
+exists in standard Questie. A party change can independently refresh the
+catalogue. Disabling the addon channel suppresses sends; disabling the
+module reconciles its own existing published entries when possible.
+
+Native Questie requests, responses and updates remain unmodified, including
+unsupported quests the server does not represent. A native and server
+snapshot for the same sender/quest with matching counters are idempotent
+in the tested Questie receiver; standard Questie has no server-authority
+marker, so different client/database state or delayed native messages can
+still temporarily disagree. The eventual AWQ protocol will have explicit
+server authority and a complete catalogue. Only the pinned Questie-335
+request format is verified. No upstream or addon changes are needed.
+
+No new configuration keys. The comment-only .conf.dist update explains
+changed source scope. Keep the existing Enabled/AutoSync settings and
+core addon channel. Startup:
+
+```text
+AWQuestieForAll QFA.3 v1.0 initialised - party-wide sources and Questie full-log requests
+```
+
+With existing DevelopmentProbe enabled, the world log reports
+`QFA.3 full-log refresh: recipient=Shooter supported quests=N` for a
+processed request/login refresh; this is not a GM-only request feature.
+`.awqp inspect QUEST_ID` can now target a human or headless member; manual
+synthetic diagnostics remain headless-only and blocked during AutoSync.
+
+### Bloodworks QFA.3 acceptance
+
+1. Use Shooter, Pally, and Alt in the existing ordinary party. Give Pally
+   and Alt at least one supported quest (e.g. Kobold Candles, Gold Dust
+   Exchange or Protect the Frontier), preferably with distinct counts.
+   Disable Questie on Pally and reload Pally. Keep Questie on Shooter.
+   Check Shooter's item/creature tooltips: both Pally and Alt should be
+   present, including quests not held by Shooter where Questie provides
+   the corresponding tooltip. Target Pally or Alt and `.awqp inspect ID`
+   if needed; no progress is fabricated and no new config is needed.
+2. Without progressing any quest, `/reload` on Shooter. Both Pally and
+   Alt's current progress should return promptly after Questie completes
+   initialisation (normally within one or two world polls, not a 30-second
+   recovery). Check the QFA.3 refresh line in the worldserver log. Repeat
+   one rapid reload; delayed/coalesced requests should still recover.
+3. With Questie still disabled on Pally, collect an item or kill a quest
+   mob on Pally. Shooter should see the actual changed count, including
+   separate objectives; Alt's data should remain correct. Abandon or turn
+   in a supported quest on Pally and verify only that character's quest
+   disappears. Reaccept if convenient.
+4. Enable Questie on Pally, reload both clients, verify the native and
+   server updates coexist with matching values. No duplicate lines for
+   a name/quest/objective, no missing companion objective. Test a quest
+   unsupported by server projection if convenient: native Questie should
+   remain functional. Check Pally sees Shooter and Alt; Shooter sees
+   Pally and Alt. Each player's local progress remains native.
+5. Log Alt out and resummon; verify clean removal/restoration. Have Pally
+   leave and rejoin the party, or form a new party, and verify no stale
+   entries, prompt state for new members, and no cross-party leakage.
+6. Repeat QFA.0 PING/PONG and relevant QFA.2 multi-objective regression.
+   The automated test also covers an unmanaged headless member, module
+   disable, core addon-channel disable, and rejection of malformed/non-
+   party requests. Native client UI and actual wire timing still require
+   Bloodworks validation.

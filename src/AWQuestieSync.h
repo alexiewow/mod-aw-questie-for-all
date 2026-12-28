@@ -24,7 +24,7 @@ namespace AWQuestie
         bool operator==(ObjectiveVector const&) const = default;
     };
 
-    // One cache per human recipient. Keys identify the bot and quest, not
+    // One cache per human recipient. Keys identify the source character and quest, not
     // the group or a Player pointer. No game objects outlive a world tick.
     template<class Guid, class Value = Objective>
     class SyncState

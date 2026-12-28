@@ -16,7 +16,7 @@ constexpr uint16 MAX_QUEST_LOG_SIZE = 25;
 constexpr uint8 QUEST_OBJECTIVES_COUNT = 4, QUEST_ITEM_OBJECTIVES_COUNT = 6;
 constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT = 4;
 enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED, QUEST_STATUS_REWARDED };
-enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY };
+enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, CHAT_MSG_PARTY_LEADER, CHAT_MSG_RAID };
 enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
 
 struct Quest
@@ -58,12 +58,13 @@ struct WorldSession
 {
     Player* player{};
     bool headless{}, loading{}, logout{};
+    unsigned security = SEC_GAMEMASTER;
     std::vector<WorldPacket> packets;
     Player* GetPlayer() const { return player; }
     bool IsHeadless() const { return headless; }
     bool PlayerLoading() const { return loading; }
     bool PlayerLogout() const { return logout; }
-    unsigned GetSecurity() const { return SEC_GAMEMASTER; }
+    unsigned GetSecurity() const { return security; }
     void SendPacket(WorldPacket* pkt) { packets.push_back(*pkt); }
 };
 struct Group
@@ -71,6 +72,8 @@ struct Group
     struct MemberSlot { ObjectGuid guid; };
     std::vector<MemberSlot> members;
     bool raid{}, bg{}, bf{};
+    ObjectGuid guid = 100;
+    ObjectGuid GetGUID() const { return guid; }
     bool isRaidGroup() const { return raid; }
     bool isBGGroup() const { return bg; }
     bool isBFGroup() const { return bf; }
@@ -190,4 +193,14 @@ struct ChatHandler
     static void BuildChatPacket(WorldPacket& p, ChatMsg type, int lang,
         Player const* sender, Player const* receiver, std::string_view msg)
     { BuildChatPacket(p, type, lang, sender->GetGUID(), receiver->GetGUID(), msg, 0); }
+};
+
+// Production request hook uses only the pinned group-chat and login surface.
+enum { PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN };
+struct PlayerScript
+{
+    PlayerScript(char const*, std::vector<int>) {}
+    virtual ~PlayerScript() = default;
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Group*) { return true; }
+    virtual void OnPlayerLogin(Player*) {}
 };

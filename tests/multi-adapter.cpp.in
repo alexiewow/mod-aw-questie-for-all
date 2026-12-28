@@ -15,9 +15,6 @@ int main()
         p->group=&group;
         ObjectAccessor::players.emplace(p->guid,p);
     }
-    PlayerbotMgr owner;
-    owner.bots={{3,&bot}};
-    botsMgr.managers={{1,&owner}};
     sessionMgr.sessions={{1,&hs},{2,&gs}};
 
     // The supplied corrected Questie database orders quest 52 as 118,822.

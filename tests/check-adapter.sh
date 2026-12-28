@@ -5,8 +5,7 @@ module=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$module/tests/stubs/AWQuestieTestCore.h.in" "$tmp/AWQuestieTestCore.h"
-cp "$module/tests/stubs/AWQuestieTestPlayerbots.h.in" "$tmp/AWQuestieTestPlayerbots.h"
-for header in Chat ChatCommand Config Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr CommandScript WorldScript; do
+for header in Chat ChatCommand Config Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr CommandScript WorldScript PlayerScript; do
     printf '#include "AWQuestieTestCore.h"\n' > "$tmp/$header.h"
 done
 build_run() {
@@ -14,11 +13,10 @@ build_run() {
     "$tmp/test"
 }
 build_run
-printf '#include "AWQuestieTestPlayerbots.h"\n' > "$tmp/PlayerbotMgr.h"
-build_run
-# Compile the protocol-neutral collector and compatibility projection against
-# the same simulated core and Playerbots API.
+# Compile all projections against the simulated standalone core.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/collector.cpp.in" -o "$tmp/collector"
 "$tmp/collector"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/multi-adapter.cpp.in" -o "$tmp/multi-adapter"
 "$tmp/multi-adapter"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/party-adapter.cpp.in" -o "$tmp/party-adapter"
+"$tmp/party-adapter"

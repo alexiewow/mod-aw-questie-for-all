@@ -252,3 +252,72 @@ end
 assert(multiLines==23)
 for key in pairs(knownKeys) do assert(not q.data:KeyExists(key)) end
 print("QFA.2 Questie full-vector and tooltip lifecycle packets passed",multiLines)
+
+-- Capture the real Questie full-log request rather than inventing a fixture.
+-- Exercise each possible Lua map iteration order, then a selection of actual
+-- serialized non-request messages to prove the narrow server recognizer.
+local reqFile=assert(io.open(tmp..'/requests','w'))
+local serializer=M.QuestieSerializer
+local request=M.QuestieComms.private
+local captures=0
+M.QuestiePlayer.GetGroupType=function() return 'party' end
+M.QuestiePlayer.numberOfGroupMembers=2
+env.UnitInBattleground=function() return false end
+env.Questie.SendCommMessage=function(_,prefix,body,channel,target,priority)
+    assert(prefix=='questie' and channel=='PARTY' and target==nil and priority=='NORMAL')
+    reqFile:write('1 ',prefix,'\t',body,'\n')
+    captures=captures+1
+end
+request:RequestQuestLog('QC_ID_REQUEST_FULL_QUESTLIST')
+local permutations={{'ver','msgVer','msgId'},{'ver','msgId','msgVer'},
+    {'msgVer','ver','msgId'},{'msgVer','msgId','ver'},
+    {'msgId','ver','msgVer'},{'msgId','msgVer','ver'}}
+for _,order in ipairs(permutations) do
+    env.pairs=function(t)
+        if t.ver and t.msgId and t.msgVer then
+            local n=0
+            return function() n=n+1; local key=order[n]; if key then return key,t[key] end end
+        end
+        return pairs(t)
+    end
+    request:RequestQuestLog('QC_ID_REQUEST_FULL_QUESTLIST')
+end
+env.pairs=pairs
+assert(captures==7)
+for _,v in ipairs({{ver='9.6.0',msgVer=5,msgId=1},{ver='9.6.0',msgVer=5,msgId=12},
+    {ver='9.6.0',msgVer=4,msgId=11},{ver='9.6.0',msgVer=5,msgId=11,extra=1},
+    {ver='bad',msgVer=5,msgId=11},{ver='9.6.0',msgVer=5,msgId='11'},
+    {ver='9.6.0',msgVer=5,msgId=11,quest={id=52}}}) do
+    reqFile:write('0 questie\t',serializer:Serialize(v,'b89'),'\n')
+end
+reqFile:close()
+
+-- Use a C++ server snapshot and a native-serializer snapshot for the same
+-- sender and objectives, interleaved with another party member's state.
+-- Questie must keep exactly one set of objective registrations per sender.
+q:ResetAll()
+local serverBody
+for line in io.lines(tmp..'/multi-sync-messages') do
+    local sender,kind,id,_,body=line:match('^(%w+) (%d+) (%d+) ([^ ]+) questie\t(.+)$')
+    if sender=='Alt' and kind=='12' and id=='12' then serverBody=body; break end
+end
+assert(serverBody)
+local nativeBody=serializer:Serialize({ver='9.6.0',msgVer=5,msgId=12,
+    [1]={1,12,2,504,109,2,15,95,109,7,15}},'b89')
+local function verifyCoexistence()
+    for _,name in ipairs({'Pally','Alt'}) do
+        local vec=assert(q:GetQuest(12,name))
+        assert(#vec==2 and vec[1].fulfilled==2 and vec[2].fulfilled==7)
+        assert(q.data:GetTooltip('m_504')[12][name][1].fulfilled==2)
+        assert(q.data:GetTooltip('m_95')[12][name][2].fulfilled==7)
+    end
+    local n=0; for _ in pairs(q.data:GetTooltip('m_504')[12]) do n=n+1 end
+    assert(n==2)
+end
+cb.questie('questie',nativeBody,'WHISPER','Pally')
+cb.questie('questie',serverBody,'WHISPER','Alt')
+cb.questie('questie',serverBody,'WHISPER','Pally')
+verifyCoexistence()
+cb.questie('questie',nativeBody,'WHISPER','Pally')
+verifyCoexistence()
+print('QFA.3 Questie native/server duplicate snapshots and independent party tooltip entries passed')

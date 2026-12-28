@@ -47,3 +47,5 @@ printf 'QFA.2 pinned Questie objective layouts verified: %s\n' "$(grep -c '^    
 sed -n '/^local stringchar = string.char$/,/^local _QuestieNameplate = /p' Compat/Compat.lua |
     sed '/^local _QuestieNameplate = /d' > "$tmp/compat.lua"
 "${LUA:-texlua}" "$module/tests/receive.lua" "$tmp"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$module/src" -x c++ "$module/tests/request.cpp.in" -o "$tmp/request"
+"$tmp/request" "$tmp/requests"

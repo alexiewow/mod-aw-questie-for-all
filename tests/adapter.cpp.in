@@ -8,8 +8,8 @@ int main()
     as.headless = cs.headless = rs.headless = true;
     Player human(1, &hs), guest(2, &hs2), alt(3, &as), cls(4, &cs), random(5, &rs), outsider(6, &os);
     Group group;
-    group.members = {{1},{2},{3},{4},{5}};
-    for (Player* p : {&human,&guest,&alt,&cls,&random})
+    group.members = {{1},{2},{3},{4}}; // random is unrelated to this party
+    for (Player* p : {&human,&guest,&alt,&cls})
     {
         p->group = &group;
         ObjectAccessor::players.emplace(p->guid,p);
@@ -43,16 +43,10 @@ int main()
     }
     alt.counts[0]=5;
     cls.counts[0]=3;
-#if AWQP_HAS_PLAYERBOTS
-    PlayerbotMgr manager;
-    manager.bots = {{3,&alt},{4,&cls}};
-    botsMgr.managers = {{1,&manager}};
-#endif
     AWQuestieForAllWorld bridge;
     bridge.OnAfterConfigLoad(false);
     auto tick = [&] { bridge.OnUpdate(1000); };
     tick();
-#if AWQP_HAS_PLAYERBOTS
     auto check = [&](WorldSession& s, unsigned i, Message kind, ObjectGuid bot, uint32 n)
     {
         auto const& packet=s.packets.at(i);
@@ -80,13 +74,11 @@ int main()
     for (auto* s : {&hs,&hs2}) check(*s,2,Message::Update,3,8);
     // Bot logs out, disappears from the accessor; no Player* needed to remove it.
     ObjectAccessor::players.erase(3);
-    manager.bots.erase(3);
     tick();
     size(4);
     for (auto* s : {&hs,&hs2}) check(*s,3,Message::Remove,3,0);
     // Rejoin and restore real progress.
     ObjectAccessor::players.emplace(3,&alt);
-    manager.bots.emplace(3,&alt);
     tick();
     size(5);
     for (auto* s : {&hs,&hs2}) check(*s,4,Message::Snapshot,3,8);
@@ -104,7 +96,7 @@ int main()
     tick();
     size(8);
     // A client may reload without server login. A periodic refresh repairs this.
-    for (unsigned i=0;i<29;++i) tick();
+    for (unsigned i=0;i<30;++i) tick();
     size(9);
     for (auto* s : {&hs,&hs2}) check(*s,8,Message::Snapshot,4,3);
     // No addon traffic while the core addon channel is disabled.
@@ -120,7 +112,7 @@ int main()
     size(10);
     assert(cls.counts[0]==3 && alt.counts[0]==8);
     // Inspect an eligible actual objective, but do not mutate the cache or
-    // send probes to any other party member. An autonomous bot is ineligible.
+    // send probes to any other party member. An unrelated bot is ineligible.
     config.automatic=true;
     tick();
     size(11);
@@ -236,8 +228,4 @@ int main()
     assert(alt.status.size()==before && !alt.status.contains(34));
     assert(cls.status.at(33).ItemCount[0]==3);
     std::cout<<"QP.4 simulated adapter: actual item counters, progress/loss/completion, turn-in, departure, rejoin, nonzero slot and scoped inspection passed\n";
-#else
-    assert(hs.packets.empty() && hs2.packets.empty());
-    std::cout<<"QP.3 simulated standalone build: automatic sync fails closed without Playerbots\n";
-#endif
 }

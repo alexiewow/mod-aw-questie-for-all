@@ -1,4 +1,5 @@
 #include "AWQuestieWire.h"
+#include "AWQuestieRequest.h"
 #include "AWQuestieSync.h"
 #include "AWQuestieState.h"
 #include "AWQuestieLegacyProjection.h"
@@ -11,6 +12,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PlayerScript.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
 #include "World.h"
@@ -20,14 +22,6 @@
 #include <mutex>
 #include <set>
 #include <vector>
-// The diagnostic-only module can still be built without Playerbots. Automatic
-// synchronisation must fail closed unless the real manager API is available.
-#if __has_include("PlayerbotMgr.h")
-#include "PlayerbotMgr.h"
-#define AWQP_HAS_PLAYERBOTS 1
-#else
-#define AWQP_HAS_PLAYERBOTS 0
-#endif
 #if __has_include("CommandScript.h")
 #include "CommandScript.h"
 #endif
@@ -46,14 +40,9 @@ namespace
         return sConfigMgr->GetOption<bool>("AWQuestieForAll.Enabled", false);
     }
 
-    bool AutoConfigured()
-    {
-        return Enabled() && sConfigMgr->GetOption<bool>("AWQuestieForAll.AutoSync", false);
-    }
-
     bool AutoEnabled()
     {
-        return AWQP_HAS_PLAYERBOTS && AutoConfigured();
+        return Enabled() && sConfigMgr->GetOption<bool>("AWQuestieForAll.AutoSync", false);
     }
 
     bool InLog(Player* player, uint32 id)
@@ -94,7 +83,7 @@ namespace
 
     bool Ready(Player* player)
     {
-        return player && player->GetSession() && player->IsInWorld() &&
+        return player && player->GetSession() && player->GetSession()->GetPlayer() == player && player->IsInWorld() &&
             !player->GetSession()->PlayerLoading() && !player->GetSession()->PlayerLogout();
     }
 
@@ -103,7 +92,6 @@ namespace
         return Ready(player) && !player->GetSession()->IsHeadless();
     }
 
-#if AWQP_HAS_PLAYERBOTS
     using PartyState = std::vector<AWQuestie::CharacterState<ObjectGuid>>;
 
     AWQuestie::QuestLifecycle Lifecycle(QuestStatus status)
@@ -166,63 +154,35 @@ namespace
         return state;
     }
 
-    // Do not classify bots by account name, guild, or headless alone.
-    // A player's manager owns bots explicitly added by that player; autonomous
-    // random bots are held by RandomPlayerbotMgr instead. All human party
-    // members (not just the bot owner) can receive these quest updates.
+    Group* OrdinaryParty(Player* player)
+    {
+        Group* group = player ? player->GetGroup() : nullptr;
+        return group && group->IsMember(player->GetGUID()) &&
+            !group->isRaidGroup() && !group->isBGGroup() && !group->isBFGroup() ? group : nullptr;
+    }
+
+    // Source membership, not account ownership or addon installation, is the
+    // authority for read-only party progress. Never publish the recipient's
+    // own quests (Questie already has them locally). No Playerbots API needed.
     PartyState CollectPartyState(Player* receiver, ChatHandler* trace = nullptr,
         ObjectGuid inspectBot = {}, uint32 inspectQuest = 0)
     {
         PartyState state;
-        Group* group = receiver->GetGroup();
-        if (trace)
-            trace->PSendSysMessage("QP.4 group: exists={} receiver-member={} bot-member={} raid={} BG={} BF={}",
-                bool(group), group && group->IsMember(receiver->GetGUID()), group && group->IsMember(inspectBot),
-                group && group->isRaidGroup(), group && group->isBGGroup(), group && group->isBFGroup());
-        if (!group || !group->IsMember(receiver->GetGUID()) ||
-            group->isRaidGroup() || group->isBGGroup() || group->isBFGroup())
+        Group* group = OrdinaryParty(receiver);
+        if (!Human(receiver) || !group)
             return state;
-
-        std::vector<PlayerbotMgr*> owners;
-        for (auto const& member : group->GetMemberSlots())
-            if (Player* player = ObjectAccessor::FindPlayer(member.guid);
-                Human(player) && player->GetGroup() == group)
-                if (PlayerbotMgr* mgr = sPlayerbotsMgr.GetPlayerbotMgr(player))
-                    owners.push_back(mgr);
-
-        if (trace)
-            trace->PSendSysMessage("QP.4 party human managers: {}", owners.size());
-
         for (auto const& member : group->GetMemberSlots())
         {
-            Player* bot = ObjectAccessor::FindPlayer(member.guid);
-            bool inspecting = trace && member.guid == inspectBot;
-            if (inspecting)
-            {
-                WorldSession* session = bot ? bot->GetSession() : nullptr;
-                trace->PSendSysMessage("QP.4 bot: found={} session={} in-world={} loading={} logout={} headless={} same-group={}",
-                    bool(bot), bool(session), bot && bot->IsInWorld(), session && session->PlayerLoading(),
-                    session && session->PlayerLogout(), session && session->IsHeadless(), bot && bot->GetGroup() == group);
-            }
-            if (!Ready(bot) || !bot->GetSession()->IsHeadless() || bot->GetGroup() != group)
+            if (member.guid == receiver->GetGUID())
                 continue;
-
-            bool managed = false;
-            for (PlayerbotMgr* mgr : owners)
-                if (mgr->GetPlayerBot(member.guid) == bot)
-                {
-                    managed = true;
-                    break;
-                }
-            if (inspecting)
-                trace->PSendSysMessage("QP.4 bot managed by a human party member: {}", managed);
-            if (!managed)
-                continue;
-
-            if (inspecting)
-                trace->PSendSysMessage("QP.4 requested quest {} in bot log: {}", inspectQuest, InLog(bot, inspectQuest));
-
-            state.push_back(CollectCharacter(bot));
+            Player* source = ObjectAccessor::FindPlayer(member.guid);
+            bool eligible = Ready(source) && source->GetGroup() == group;
+            if (trace && member.guid == inspectBot)
+                trace->PSendSysMessage("QFA.3 party source: ready={} headless={} quest {} in log={}",
+                    eligible, eligible && source->GetSession()->IsHeadless(),
+                    inspectQuest, eligible && InLog(source, inspectQuest));
+            if (eligible)
+                state.push_back(CollectCharacter(source));
         }
         return state;
     }
@@ -280,7 +240,6 @@ namespace
             }
         return desired;
     }
-#endif
 
     bool Queue(Player* receiver, Message kind, Sync::Key const& key, AWQuestie::ObjectiveVector const& objective)
     {
@@ -289,7 +248,7 @@ namespace
             return false;
 
         // Use GUIDs, not a stored Player*, so a previously advertised quest can
-        // be removed even after its bot logs out. Never broadcast the packet.
+        // be removed even after its source logs out. Never broadcast the packet.
         // Snapshots and departure cleanup use WHISPER; updates use PARTY.
         WorldPacket packet;
         ChatHandler::BuildChatPacket(packet, kind == Message::Update ? CHAT_MSG_PARTY : CHAT_MSG_WHISPER,
@@ -344,7 +303,6 @@ namespace
             trace.PSendSysMessage("QP.4 world tick: {} auto={} addon={} session-map={} accessor={} ready={} loading={} logout={}",
                 receiver->GetName(), active, addon, sessionMap, accessor, Human(receiver),
                 receiver->GetSession()->PlayerLoading(), receiver->GetSession()->PlayerLogout());
-#if AWQP_HAS_PLAYERBOTS
             if (!Human(receiver))
             {
                 trace.SendSysMessage("QP.4 inspection stopped: human recipient is not ready.");
@@ -352,7 +310,7 @@ namespace
             }
             Sync::Objectives desired = Collect(receiver, &trace, request.bot, request.quest);
             auto it = desired.find(Sync::Key{request.bot, request.quest});
-            trace.PSendSysMessage("QFA.2 collector: {} eligible quests; requested quest eligible={}",
+            trace.PSendSysMessage("QFA.3 collector: {} eligible quests; requested quest eligible={}",
                 desired.size(), it != desired.end());
             if (it != desired.end() && active && addon)
             {
@@ -362,11 +320,56 @@ namespace
                 trace.PSendSysMessage("QFA.2 real snapshot probe: quest {} objectives={} queued={}",
                     request.quest, it->second.values.size(), queued);
             }
-#else
-            trace.SendSysMessage("QP.4 inspection: Playerbots API unavailable.");
-#endif
         }
     }
+
+    // Chat hooks run on session/map threads. Queue only authenticated source
+    // GUIDs; all collection, cache decisions and delivery stay on the world
+    // thread. A bounded set coalesces repeated requests before each poll.
+    constexpr std::size_t MaxPendingRefresh = 1024;
+    std::mutex refreshMutex;
+    std::set<ObjectGuid> pendingRefresh;
+
+    void RequestRefresh(ObjectGuid recipient)
+    {
+        std::lock_guard guard(refreshMutex);
+        if (pendingRefresh.size() < MaxPendingRefresh)
+            pendingRefresh.insert(recipient);
+    }
+
+    std::set<ObjectGuid> TakeRefreshRequests()
+    {
+        std::set<ObjectGuid> requests;
+        std::lock_guard guard(refreshMutex);
+        requests.swap(pendingRefresh);
+        return requests;
+    }
+
+    class AWQuestieRequestChat final : public PlayerScript
+    {
+    public:
+        AWQuestieRequestChat() : PlayerScript("AWQuestieRequestChat", {
+            PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN }) {}
+
+        bool OnPlayerCanUseChat(Player* player, uint32 type, uint32 lang,
+            std::string& msg, Group* group) override
+        {
+            if (lang == LANG_ADDON && (type == CHAT_MSG_PARTY || type == CHAT_MSG_PARTY_LEADER) &&
+                AWQuestie::FullLogRequest::Matches(msg) && AutoEnabled() &&
+                sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL) && Human(player) &&
+                group && OrdinaryParty(player) == group)
+                RequestRefresh(player->GetGUID());
+            // Native Questie still handles its own requests and responses.
+            // Never block, rewrite or trust native progress as server state.
+            return true;
+        }
+
+        void OnPlayerLogin(Player* player) override
+        {
+            if (AutoEnabled() && player && player->GetSession() && !player->GetSession()->IsHeadless())
+                RequestRefresh(player->GetGUID());
+        }
+    };
 
     class AWQuestieForAllWorld final : public WorldScript
     {
@@ -375,21 +378,21 @@ namespace
 
         void OnAfterConfigLoad(bool reload) override
         {
-            LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}, Playerbots API {}",
+            LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}",
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
-                AutoEnabled() ? "enabled" : "disabled", AWQP_HAS_PLAYERBOTS ? "available" : "unavailable");
+                AutoEnabled() ? "enabled" : "disabled");
             LOG_INFO("module", "AWQuestieForAll QFA.1 v1.0 {} - common quest-state collector, QP.4 compatibility projection",
                 reload ? "reloaded" : "initialised");
             LOG_INFO("module", "AWQuestieForAll QFA.2 v1.0 {} - verified multi-objective Questie projection",
                 reload ? "reloaded" : "initialised");
-            if (AutoConfigured() && !AWQP_HAS_PLAYERBOTS)
-                LOG_ERROR("module", "AWQuestieForAll AutoSync unavailable: PlayerbotMgr.h not found at build time");
+            LOG_INFO("module", "AWQuestieForAll QFA.3 v1.0 {} - party-wide sources and Questie full-log requests",
+                reload ? "reloaded" : "initialised");
         }
 
         void OnUpdate(uint32 diff) override
         {
             // OnWorldUpdate is called after map updates, on the world thread.
-            // No quest/group state is read from map-thread player callbacks.
+            // Quest progress is read only here, not in map-thread chat callbacks.
             if (diff < remaining)
             {
                 remaining -= diff;
@@ -398,6 +401,7 @@ namespace
             remaining = 1000; // coalesce slow ticks; never run a catch-up burst
             RunInspections();
             bool active = AutoEnabled();
+            auto requests = TakeRefreshRequests();
             if (!active && recipients.empty())
                 return;
             // No addon packets while the core channel is disabled. Preserve
@@ -429,10 +433,8 @@ namespace
                 }
 
                 Sync::Objectives desired;
-#if AWQP_HAS_PLAYERBOTS
                 if (active)
                     desired = Collect(receiver);
-#endif
                 if (it == recipients.end())
                 {
                     if (desired.empty())
@@ -441,10 +443,26 @@ namespace
                 }
 
                 auto& state = it->second;
-                // The client can /reload or miss its initial snapshot without
-                // disconnecting. Refresh at most once per 30 polls; unchanged
-                // objectives produce no intervening packets.
-                bool refresh = ++state.polls >= 30;
+                // Ordinary deltas are unchanged. Requests refresh this recipient
+                // only, with at most one forced catalogue per two world polls;
+                // a request during cooldown is deferred, never lost to it.
+                Group* party = OrdinaryParty(receiver);
+                ObjectGuid partyGuid = party ? party->GetGUID() : ObjectGuid{};
+                bool partyChanged = state.party != partyGuid;
+                state.party = partyGuid;
+                if (state.cooldown)
+                    --state.cooldown;
+                state.requested = active && (state.requested || requests.contains(guid));
+                bool requested = state.requested && !state.cooldown;
+                bool refresh = ++state.polls >= 30 || requested || partyChanged;
+                if (requested && sConfigMgr->GetOption<bool>("AWQuestieForAll.DevelopmentProbe", false))
+                    LOG_INFO("module", "QFA.3 full-log refresh: recipient={} supported quests={}",
+                        receiver->GetName(), desired.size());
+                if (refresh)
+                {
+                    state.requested = false;
+                    state.cooldown = 2;
+                }
                 state.sync.Reconcile(desired, refresh,
                     [receiver](Message kind, Sync::Key const& key, AWQuestie::ObjectiveVector const& obj)
                     {
@@ -470,6 +488,9 @@ namespace
         {
             Sync sync;
             uint32 polls = 0;
+            uint32 cooldown = 0;
+            bool requested = false;
+            ObjectGuid party{};
         };
 
         uint32 remaining = 1000;
@@ -496,7 +517,7 @@ namespace
         }
 
     private:
-        static Player* Target(ChatHandler* handler)
+        static Player* Target(ChatHandler* handler, bool headless = true)
         {
             WorldSession* session = handler->GetSession();
             if (!session || !session->GetPlayer() || session->IsHeadless() ||
@@ -510,10 +531,11 @@ namespace
             Player* player = session->GetPlayer();
             Player* bot = handler->getSelectedPlayer();
             if (!bot || bot == player || !bot->IsInWorld() || !bot->GetSession() ||
-                !bot->GetSession()->IsHeadless() || !player->GetGroup() ||
+                (headless && !bot->GetSession()->IsHeadless()) || !player->GetGroup() ||
                 player->GetGroup() != bot->GetGroup() || player->GetGroup()->isRaidGroup())
             {
-                handler->SendSysMessage("QP.2 requires a selected headless member of your non-raid party.");
+                handler->SendSysMessage(headless ? "QP.2 requires a selected headless member of your non-raid party." :
+                    "QFA.3 inspection requires a selected member of your non-raid party.");
                 return nullptr;
             }
             return bot;
@@ -544,7 +566,7 @@ namespace
 
         static bool Inspect(ChatHandler* handler, uint32 id)
         {
-            Player* bot = Target(handler);
+            Player* bot = Target(handler, false);
             if (!bot || !id)
                 return true;
             RequestInspect(handler->GetSession()->GetPlayer()->GetGUID(), bot->GetGUID(), id);
@@ -609,5 +631,6 @@ namespace
 void AddAWQuestieForAllScripts()
 {
     new AWQuestieForAllWorld();
+    new AWQuestieRequestChat();
     new AWQuestieCommands();
 }

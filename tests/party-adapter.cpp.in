@@ -1,0 +1,120 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    using namespace AWQuestie;
+    WorldSession ss, ps, as, rs, os, ns;
+    as.headless=rs.headless=true;
+    ss.security=ps.security=ns.security=0; // request path is not GM-only
+    Player shooter(1,&ss), pally(2,&ps), alt(3,&as), random(4,&rs), outsider(5,&os), newcomer(6,&ns);
+    Group group, other;
+    other.guid=200;
+    group.members={{1},{2},{3},{4}};
+    other.members={{5}};
+    for (auto* p : {&shooter,&pally,&alt,&random}) p->group=&group;
+    outsider.group=&other;
+    for (auto* p : {&shooter,&pally,&alt,&random,&outsider,&newcomer})
+        ObjectAccessor::players.emplace(p->guid,p);
+    sessionMgr.sessions={{1,&ss},{2,&ps},{3,&as},{4,&rs},{5,&os},{6,&ns}};
+    Quest kill;
+    objectMgr.quests.emplace(7,kill);
+    Quest item;
+    item.RequiredNpcOrGo={}; item.RequiredNpcOrGoCount={};
+    item.RequiredItemId[0]=772; item.RequiredItemCount[0]=8; item.flags=0;
+    objectMgr.quests.emplace(60,item);
+    Quest multi;
+    multi.RequiredNpcOrGo={118,822,0,0}; multi.RequiredNpcOrGoCount={8,5,0,0};
+    objectMgr.quests.emplace(52,multi);
+    shooter.quests[0]=7; shooter.status[7]=QUEST_STATUS_INCOMPLETE; shooter.counts[0]=1;
+    pally.quests[0]=60; pally.status[60]=QUEST_STATUS_INCOMPLETE; pally.status.at(60).ItemCount[0]=2;
+    alt.quests[0]=52; alt.status[52]=QUEST_STATUS_INCOMPLETE; alt.counts[0]=3; alt.extraCounts[0][1]=4;
+    random.quests[0]=7; random.status[7]=QUEST_STATUS_INCOMPLETE; random.counts[0]=5;
+    outsider.quests[0]=7; outsider.status[7]=QUEST_STATUS_INCOMPLETE;
+    newcomer.quests[0]=7; newcomer.status[7]=QUEST_STATUS_INCOMPLETE; newcomer.counts[0]=6;
+    AWQuestieForAllWorld bridge;
+    AWQuestieRequestChat chat;
+    auto tick=[&]{bridge.OnUpdate(1000);};
+    auto clear=[&]{for (auto* s:{&ss,&ps,&as,&rs,&os,&ns}) s->packets.clear();};
+    auto counts=[&](std::size_t a,std::size_t b,std::size_t n=0){
+        assert(ss.packets.size()==a && ps.packets.size()==b && ns.packets.size()==n);
+        assert(as.packets.empty() && rs.packets.empty() && os.packets.empty());
+        for (auto* s:{&ss,&ps,&ns}) for (auto const& p:s->packets)
+            assert(p.to==s->player->guid && p.from!=p.to && p.from!=outsider.guid);
+    };
+    auto expect=[&](WorldSession& s,std::size_t index,Message kind,ObjectGuid from,uint32 quest,
+        std::vector<Objective> v){
+        auto const& packet=s.packets.at(index);
+        assert(packet.from==from && packet.wire==Wire::Encode(kind,quest,v));
+        assert(packet.type==(kind==Message::Update?CHAT_MSG_PARTY:CHAT_MSG_WHISPER));
+    };
+    std::vector<Objective> p{{772,2,8,ObjectiveType::Item}}, a{{118,3,8},{822,4,5}}, r{{6,5,8}};
+    // Fixed request in one of the six actual serializer field orders (wire
+    // test cross-checks this fixture against Questie's real output).
+    std::string request="questie\tB+$($ver(&9.6.0(|msgVerF(&msgIdL";
+    auto send=[&](Player* who,Group* g,std::string msg,uint32 type=CHAT_MSG_PARTY,uint32 lang=LANG_ADDON){
+        std::string original=msg;
+        assert(chat.OnPlayerCanUseChat(who,type,lang,msg,g)); // native always forwarded
+        assert(msg==original);
+    };
+    tick(); counts(3,3);
+    expect(ss,0,Message::Snapshot,2,60,p); expect(ss,1,Message::Snapshot,3,52,a);
+    expect(ss,2,Message::Snapshot,4,7,r);
+    expect(ps,0,Message::Snapshot,1,7,{{6,1,8}});
+    clear(); tick(); counts(0,0);
+    // Human source has no addon traffic whatsoever; only the real core state
+    // changes. Both types of source are published to their peer recipients.
+    pally.status.at(60).ItemCount[0]=3; p[0].done=3;
+    shooter.counts[0]=2; tick(); counts(1,1);
+    expect(ss,0,Message::Update,2,60,p); expect(ps,0,Message::Update,1,7,{{6,2,8}});
+    clear();
+    // Reload request: no gameplay change, no GM permission needed, native
+    // request passes unchanged, targeted snapshot on next poll, not 30s.
+    for (int i=0;i<20;++i) send(&shooter,&group,request);
+    assert(ss.packets.empty()); tick(); counts(3,0);
+    expect(ss,0,Message::Snapshot,2,60,p); expect(ss,1,Message::Snapshot,3,52,a);
+    expect(ss,2,Message::Snapshot,4,7,r);
+    clear();
+    // Requests during cooldown coalesce and are serviced on the next
+    // eligible poll (not dropped). Other recipients never get these packets.
+    send(&shooter,&group,request,CHAT_MSG_PARTY_LEADER); tick(); counts(0,0);
+    tick(); counts(3,0); clear();
+    // Invalid packet, non-addon, wrong channel, wrong group, bot sender,
+    // nonmember sender, and native update packets cannot trigger snapshots.
+    send(&shooter,&group,request+"!"); send(&shooter,&group,request,CHAT_MSG_PARTY,LANG_ADDON+100);
+    send(&shooter,&group,request,CHAT_MSG_RAID); send(&shooter,&other,request);
+    send(&alt,&group,request); send(&outsider,&group,request);
+    send(&shooter,&group,Wire::Encode(Message::Update,7,6,2,8));
+    tick(); tick(); counts(0,0);
+    // A party-only addition: new human recipient receives all four other
+    // members, and existing human recipients each learn the newcomer's quest.
+    group.members.push_back({6}); newcomer.group=&group;
+    tick(); counts(1,1,4);
+    expect(ss,0,Message::Snapshot,6,7,{{6,6,8}}); clear();
+    // Login after a reconnect can refresh even if a cached recipient did not
+    // disappear between world polls. Party id changes likewise force refresh.
+    chat.OnPlayerLogin(&shooter); tick(); counts(4,0,0); clear();
+    group.guid=101; tick(); counts(4,4,4); clear();
+    // Departure or abandon sheds only affected source/quest, not others.
+    pally.quests[0]=0; alt.group=nullptr;
+    tick(); counts(2,1,2);
+    expect(ss,0,Message::Remove,2,60,p); expect(ss,1,Message::Remove,3,52,a); clear();
+    alt.group=&group; tick(); counts(1,1,1); clear();
+    // Unsupported parties, disabled core channel and module cannot use the
+    // new request path. Disable/re-enable behavior remains reconciled.
+    world.addon=false; send(&shooter,&group,request); tick(); counts(0,0); world.addon=true;
+    tick(); counts(3,4,3); clear();
+    group.raid=true; send(&shooter,&group,request); tick(); counts(3,4,3); clear();
+    tick(); counts(0,0); group.raid=false;
+    tick(); counts(3,4,3); clear();
+    config.automatic=false; send(&shooter,&group,request); tick(); counts(3,4,3); clear();
+    tick(); counts(0,0); config.automatic=true;
+    tick(); counts(3,4,3); clear();
+    // Bound pending data, prove duplicate keys coalesce; no raw pointers.
+    for (ObjectGuid i=1000;i<3000;++i) RequestRefresh(i);
+    assert(TakeRefreshRequests().size()==MaxPendingRefresh);
+    assert(TakeRefreshRequests().empty());
+    assert(pally.status.at(60).ItemCount[0]==3 && alt.counts[0]==3);
+    std::cout<<"QFA.3 standalone party adapter: human and all headless sources, recipient isolation, request-driven full snapshots, coalesced cooldown, native passthrough, join/login/departure, disable and queue bound passed\n";
+}

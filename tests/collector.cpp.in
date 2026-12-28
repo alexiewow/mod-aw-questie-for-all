@@ -3,10 +3,6 @@
 #include <iostream>
 #include <random>
 
-#if !AWQP_HAS_PLAYERBOTS
-#error This test expects the simulated Playerbots manager API.
-#endif
-
 // Independent reference of the QFA.0/QP.4 collector's old compatibility
 // predicates, including its treatment of orphan counts and nonzero item slots.
 // Do not update this reference when adding later projection capabilities.
@@ -81,10 +77,6 @@ int main()
         p->group = &group;
         ObjectAccessor::players.emplace(p->guid,p);
     }
-    PlayerbotMgr owner;
-    owner.bots = {{2,&bot}};
-    botsMgr.managers = {{1,&owner}};
-
     Quest mixed;
     mixed.RequiredNpcOrGo = {6,-99,0,17};
     mixed.RequiredNpcOrGoCount = {8,3,4,2};
@@ -126,19 +118,20 @@ int main()
     for (auto const& q : state.quests)
         assert(!ProjectLegacy(q).objective);
 
-    // Source scope is unchanged for every human recipient, including guests;
-    // an eligible bot with no quests is represented, humans/random bots are not.
+    // QFA.3 source scope: all ready party members except recipient, including
+    // human and unmanaged headless sources, even with empty quest logs.
     auto party = CollectPartyState(&guest);
-    assert(party.size() == 1 && party[0].guid == 2 && party[0].quests.size() == 3);
+    assert(party.size() == 3 && party[0].guid == 1 && party[1].guid == 2 &&
+        party[1].quests.size() == 3 && party[2].guid == 4);
     assert(Collect(&guest).empty());
     bot.quests = {};
     party = CollectPartyState(&human);
-    assert(party.size() == 1 && party[0].quests.empty());
+    assert(party.size() == 3 && party[0].quests.empty());
     group.raid = true; assert(CollectPartyState(&human).empty()); group.raid = false;
     group.bg = true; assert(CollectPartyState(&human).empty()); group.bg = false;
     group.bf = true; assert(CollectPartyState(&human).empty()); group.bf = false;
-    bs.loading = true; assert(CollectPartyState(&human).empty()); bs.loading = false;
-    bot.group = nullptr; assert(CollectPartyState(&human).empty()); bot.group = &group;
+    bs.loading = true; assert(CollectPartyState(&human).size() == 2); bs.loading = false;
+    bot.group = nullptr; assert(CollectPartyState(&human).size() == 2); bot.group = &group;
 
     // A value snapshot does not track later changes to core-owned arrays/maps.
     assert(state.quests[0].counted[5].done == 7);

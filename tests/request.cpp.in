@@ -1,0 +1,40 @@
+#include "../src/AWQuestieRequest.h"
+#include "../src/AWQuestieWire.h"
+#include <cassert>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+int main(int argc, char** argv)
+{
+    using AWQuestie::FullLogRequest;
+    assert(argc == 2);
+    std::ifstream f(argv[1]);
+    assert(f);
+    std::string line;
+    unsigned accepted=0, rejected=0;
+    bool fixture=false;
+    while (std::getline(f,line))
+    {
+        assert(line.size()>2 && line[1]==' ');
+        std::string wire=line.substr(2);
+        bool expected=line[0]=='1';
+        assert(FullLogRequest::Matches(wire)==expected);
+        if (!expected) { ++rejected; continue; }
+        ++accepted;
+        fixture |= wire=="questie\tB+$($ver(&9.6.0(|msgVerF(&msgIdL";
+        // All truncations, trailing bytes, altered prefixes, invalid b89,
+        // overlong messages and literal non-request Questie packets fail.
+        for (std::size_t n=0; n<wire.size(); ++n)
+            assert(!FullLogRequest::Matches(std::string_view(wire).substr(0,n)));
+        assert(!FullLogRequest::Matches(wire+"!"));
+        assert(!FullLogRequest::Matches(wire+std::string(256,'a')));
+        auto bad=wire; bad[0]='Q'; assert(!FullLogRequest::Matches(bad));
+        bad=wire; bad[8]='\0'; assert(!FullLogRequest::Matches(bad));
+    }
+    assert(accepted==7 && rejected==7 && fixture);
+    for (auto kind : {AWQuestie::Message::Snapshot,AWQuestie::Message::Update,AWQuestie::Message::Remove})
+        assert(!FullLogRequest::Matches(AWQuestie::Wire::Encode(kind,52,118,1,8)));
+    std::cout<<"QFA.3 real Questie request encoding: "<<accepted<<" requests accepted, "<<rejected
+        <<" serialized non-requests plus truncation, prefix and size rejection passed\n";
+}
