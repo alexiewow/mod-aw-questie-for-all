@@ -1,0 +1,126 @@
+#include "../src/AWQuestieDiagnostics.cpp"
+#include <iostream>
+
+int main()
+{
+    AWQuestieProbeChat chat;
+    AWQuestieProbePackets packets;
+    AWQuestieProbeWorld poll;
+    WorldSession a, b, c;
+    Player human({1}, &a), bot({2}, &b), other({3}, &c);
+    b.headless = true;
+    ObjectAccessor::players = {{human.guid, &human}, {bot.guid, &bot}, {other.guid, &other}};
+    Group group{{human.guid, bot.guid, other.guid}};
+    human.group = bot.group = other.group = &group;
+
+    auto whisper = [&](std::string msg, Player* from = nullptr, Player* to = nullptr, uint32 lang = LANG_ADDON)
+    {
+        return chat.OnPlayerCanUseChat(from ? from : &human, CHAT_MSG_WHISPER, lang,
+            msg, to ? to : &human);
+    };
+    assert(whisper("questie\twhatever"));
+    assert(whisper("AWQother\t1\tPING\ta"));
+    assert(whisper("AWQ\t1\tPING\ta", &human, &human, LANG_UNIVERSAL));
+    for (std::string invalid : {"AWQ", "AWQ\t", "AWQ\t2\tPING\ta", "AWQ\t1\tPONG\ta",
+        "AWQ\t1\tPING\t", "AWQ\t1\tPING\ta\tb", "AWQ\t1\tPING\ta b",
+        "AWQ\t1\tPING\tabcdefghijklmnopqrstuvwxyz", "AWQ\t1\tPING\t!"})
+        assert(!whisper(invalid));
+    assert(a.packets.empty());
+    assert(!whisper("AWQ\t1\tPING\tone", &human, &other));
+    assert(!whisper("AWQ\t1\tPING\tone", &other, &human));
+    assert(!whisper("AWQ\t1\tPING\tone", &bot, &bot));
+    a.security = 0;
+    assert(!whisper("AWQ\t1\tPING\tone"));
+    a.security = SEC_GAMEMASTER;
+    a.loading = true; assert(!whisper("AWQ\t1\tPING\tone")); a.loading = false;
+    a.logout = true; assert(!whisper("AWQ\t1\tPING\tone")); a.logout = false;
+    human.inWorld = false; assert(!whisper("AWQ\t1\tPING\tone")); human.inWorld = true;
+    config.enabled = false; assert(!whisper("AWQ\t1\tPING\tone")); config.enabled = true;
+    config.probe = false; assert(!whisper("AWQ\t1\tPING\tone")); config.probe = true;
+    world.addon = false; assert(!whisper("AWQ\t1\tPING\tone")); world.addon = true;
+    assert(a.packets.empty() && b.packets.empty() && c.packets.empty());
+    std::string reserved = "AWQ\t1\tPONG\tfake", normal = "questie\tabc";
+    Guild guild; Channel channel;
+    assert(!chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, reserved));
+    assert(!chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, reserved, &group));
+    assert(!chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, reserved, &guild));
+    assert(!chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, reserved, &channel));
+    assert(chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, normal, &group));
+    assert(chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, normal, &guild));
+    assert(chat.OnPlayerCanUseChat(&human, CHAT_MSG_PARTY, LANG_ADDON, normal, &channel));
+    assert(!whisper("AWQ\t1\tPING\tSentinel-01_ok"));
+    assert(a.packets.size() == 1 && b.packets.empty() && c.packets.empty());
+    auto const& pong = a.packets.front();
+    assert(pong.wire == "AWQ\t1\tPONG\tSentinel-01_ok" && pong.from == human.guid &&
+        pong.to == human.guid && pong.type == CHAT_MSG_WHISPER && pong.lang == LANG_ADDON);
+    assert(!whisper("AWQ\t1\tPING\ttwo")); // immediate process-wide throttle
+    assert(a.packets.size() == 1);
+    // Pure parser boundaries (no sleep required).
+    assert(ParsePing("AWQ\t1\tPING\t123456789012345678901234").size() == 24);
+    assert(ParsePing("AWQ\t1\tPING\t1234567890123456789012345").empty());
+
+    auto details = [](ObjectGuid recipient, ObjectGuid sharer, uint32 quest)
+    {
+        WorldPacket p;
+        p.opcode = SMSG_QUESTGIVER_QUEST_DETAILS;
+        p.put(recipient.value); p.put(sharer.value); p.put(quest);
+        p.rpos(5); // observer must not touch original cursor
+        return p;
+    };
+    bot.divider = human.guid;
+    auto offer = details(bot.guid, human.guid, 60);
+    auto wrong = offer; wrong.opcode = 0;
+    packets.OnPacketSent(&b, wrong);
+    wrong = offer; wrong.bytes.resize(19); packets.OnPacketSent(&b, wrong);
+    packets.OnPacketSent(nullptr, offer);
+    packets.OnPacketSent(&a, offer);
+    packets.OnPacketSent(&b, details({99}, human.guid, 60));
+    packets.OnPacketSent(&b, details(bot.guid, {}, 60));
+    packets.OnPacketSent(&b, details(bot.guid, bot.guid, 60));
+    packets.OnPacketSent(&b, details(bot.guid, {1000}, 60));
+    packets.OnPacketSent(&b, details(bot.guid, other.guid, 60));
+    packets.OnPacketSent(&b, details(bot.guid, human.guid, 0));
+    config.probe = false; packets.OnPacketSent(&b, offer); config.probe = true;
+    config.enabled = false; packets.OnPacketSent(&b, offer); config.enabled = true;
+    assert(offers.empty());
+    packets.OnPacketSent(&b, offer);
+    assert(offer.pos == 5 && offers.size() == 1);
+    assert(bot.divider == human.guid && bot.quests[0] == 0 && b.packets.empty());
+    poll.OnUpdate(999);
+    assert(logs.empty() && offers.size() == 1);
+    poll.OnUpdate(1);
+    assert(offers.empty() && logs.size() == 1);
+    assert((std::vector<std::string>(logs[0].begin()+1, logs[0].end()) ==
+        std::vector<std::string>{"2","1","60","1","1","1","1","0"}));
+    packets.OnPacketSent(&b, offer);
+    bot.quests[7] = 60; bot.divider = {}; // simulate external native acceptance
+    poll.OnUpdate(1000);
+    assert(logs.back()[7] == "0" && logs.back()[8] == "1");
+    assert(bot.quests[7] == 60 && bot.divider == ObjectGuid{});
+    bot.divider = human.guid;
+    packets.OnPacketSent(&b, offer);
+    ObjectAccessor::players.erase(bot.guid);
+    poll.OnUpdate(1000);
+    assert(logs.back()[4] == "0" && logs.back()[8] == "0");
+    ObjectAccessor::players[bot.guid] = &bot;
+    packets.OnPacketSent(&b, offer);
+    human.group = nullptr;
+    poll.OnUpdate(1000);
+    assert(logs.back()[6] == "0");
+    human.group = &group;
+    for (std::size_t i = 0; i < MaxOffers + 5; ++i) packets.OnPacketSent(&b, offer);
+    assert(offers.size() == MaxOffers && overflow);
+    auto before = logs.size();
+    poll.OnUpdate(1000);
+    assert(logs.size() == before + MaxOffers + 1 && offers.empty() && !overflow);
+    packets.OnPacketSent(&b, offer);
+    config.probe = false;
+    before = logs.size(); poll.OnUpdate(1000);
+    assert(offers.empty() && logs.size() == before);
+    config.probe = true;
+    packets.OnPacketSent(&b, offer);
+    poll.OnAfterConfigLoad(true);
+    assert(offers.empty() && !overflow);
+    assert(bot.quests[7] == 60 && bot.divider == human.guid && b.packets.empty());
+    std::cout << "QFA.0 simulated probe: prefix isolation, GM self-whisper, parser, throttle, native share packet filtering, bounded queue, lifecycle observations and no mutation passed\n";
+}

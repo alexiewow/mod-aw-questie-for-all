@@ -165,3 +165,102 @@ party selection, real-counter reads, dispatch, cleanup and refresh.
 
 These tests are not a full AzerothCore build, do not execute the real
 map scheduler, and do not verify network delivery or rendering in WoW.
+
+## QFA.0 development-only protocol and quest share probes
+
+The QFA.0 patch adds two read-only diagnostics without changing QP.4
+synchronisation. The provisional AlexieWoW quest protocol reserves the
+case-sensitive addon prefix `AWQ`. Client messages with that prefix are
+consumed rather than relayed in the core-supported addon chat channels,
+even when the development probe is disabled. Other addon prefixes and
+ordinary chat are not changed.
+
+The probe is off by default. Enable it on a development realm only,
+keeping your existing AutoSync value:
+
+```ini
+AWQuestieForAll.Enabled = 1
+AWQuestieForAll.DevelopmentProbe = 1
+```
+
+Build/install and conform the realm with the new .conf.dist. The module
+log should report `AWQuestieForAll QFA.0 v1.0 initialised - development probe enabled`.
+No changes to the core or Playerbots are required.
+
+### AW protocol transport acceptance
+
+Requires the core addon channel and an in-game GM account. This probe is
+not a production protocol implementation and does not need Questie or
+QuestieLog. In the 3.3.5a client, run these two separate chat commands
+(the first registers a temporary receiver until /reload):
+
+```lua
+/run AWQProbe=AWQProbe or CreateFrame("Frame");AWQProbe:RegisterEvent("CHAT_MSG_ADDON");AWQProbe:SetScript("OnEvent",function(_,_,p,m,c,s) if p=="AWQ" then print(p,m,c,s) end end)
+/run SendAddonMessage("AWQ","1\tPING\tdev-001","WHISPER",UnitName("player"))
+```
+
+Expect exactly one `AWQ 1 PONG dev-001 WHISPER <your character name>`
+event (tabs are displayed as whitespace), not a relayed PING. Try again
+with a different nonce after at least one second. The case-sensitive
+nonce must be 1–24 ASCII letters, digits, hyphens or underscores.
+
+- Repeat with a normal non-GM account: expect no response or echo.
+- From a GM, send `1\tPING\tdev-002` to another player instead of
+  yourself, or send it to PARTY with a party member also running the
+  temporary receiver: no response or relay.
+- Try `1\tPONG\tfake`, `2\tPING\tdev-003` or an invalid nonce:
+  no response or relay. In particular a second client must not receive
+  forged PONG messages sent with the reserved prefix.
+- With DevelopmentProbe off (or the master switch off), no response or
+  relay; with the core addon channel off, no response.
+- Recheck Questie tooltips and normal addon/chat traffic. No change to
+  existing Questie traffic is intended.
+
+The probe replies at most once per 250 ms globally, not per player. This
+is a bounded GM diagnostic, not the production request rate limiter.
+
+### Native quest share observation acceptance
+
+With DevelopmentProbe enabled, a human should join an ordinary
+non-raid party containing an eligible headless bot who does not yet have
+a shareable quest held by the human, and share it via the native quest
+log. Check the worldserver module log for:
+
+```text
+QFA.0 share offer: bot=... sharer=... quest=... ready=... sharer-ready=... same-party=... pending-divider=... held=...
+```
+
+The packet observation identifies an ordinary native DETAILS packet from
+the core's quest-share path (recipient's own GUID, distinct player
+divider/sharer GUID, quest ID). The GUIDs in the log are low player
+counters. The other fields are observed on the next roughly one-second
+world poll; they may differ from the moment of the offer. In particular
+`held=true` with `pending-divider=false` may indicate that native
+Playerbots already accepted, not that this probe accepted the quest.
+
+Repeat with a player-added AltBot/ClassBot, and if available a second
+human sharer who is not the bot's controller. A bot already holding the
+quest, ineligible for it, with a full log, or without a genuine offer
+should not yield an ordinary DETAILS observation. NPC quest windows
+and human recipients should not be recorded. Auto-complete/request-items
+and party-accept confirmation packets are explicitly out of scope.
+
+The probe never accepts, declines or abandons a quest, never changes a
+divider, and never changes QP.4's publication cache. Its queue holds
+only GUIDs/quest IDs (up to 64 per world poll); overflow is logged, and
+reload or disabling the probe discards pending observations.
+
+### QFA.0 offline regression
+
+```sh
+sh tests/check-wire.sh /path/to/Questie-335
+sh tests/check-adapter.sh
+sh tests/check-probe.sh
+```
+
+The third test compiles the actual new probe source against simulated
+pinned core interfaces and verifies request parsing, filtering, GM-only
+self-whisper response, throttle, native packet selection, queue bounds,
+world-poll observations, reload/disable and no quest state mutation.
+A native AzerothCore build and the two in-game acceptance tests above
+remain required.

@@ -9,3 +9,9 @@ AWQuestieForAll.Enabled = 0
 # parties. Requires Enabled = 1, the addon channel, and Playerbots support.
 # Leave off for manual QP.2 diagnostics.
 AWQuestieForAll.AutoSync = 0
+
+# QFA.0 GM-only AW quest protocol PING/PONG and read-only observation of
+# ordinary native share offers to headless sessions. Requires Enabled = 1.
+# The PING/PONG probe also requires the core addon channel.
+# Development realms only. Does not accept or abandon any quest.
+AWQuestieForAll.DevelopmentProbe = 0

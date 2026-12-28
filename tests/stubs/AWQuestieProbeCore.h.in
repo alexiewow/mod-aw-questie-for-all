@@ -1,0 +1,172 @@
+#pragma once
+// Simulated API surface only; no native core scheduling or networking.
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+using uint8 = std::uint8_t;
+using uint16 = std::uint16_t;
+using uint32 = std::uint32_t;
+struct ObjectGuid
+{
+    std::uint64_t value = 0;
+    bool IsPlayer() const { return value && value < 1000; }
+    uint32 GetCounter() const { return static_cast<uint32>(value); }
+    auto operator<=>(ObjectGuid const&) const = default;
+};
+enum { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, LANG_ADDON, LANG_UNIVERSAL,
+    SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL, SMSG_QUESTGIVER_QUEST_DETAILS,
+    PLAYERHOOK_CAN_PLAYER_USE_CHAT, PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT,
+    PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_CAN_PLAYER_USE_GUILD_CHAT,
+    PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT, SERVERHOOK_ON_PACKET_SENT,
+    WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE };
+constexpr int MAX_QUEST_LOG_SIZE = 25;
+struct WorldPacket
+{
+    uint16 opcode = 0;
+    std::vector<uint8> bytes;
+    std::size_t pos = 0;
+    ObjectGuid from{}, to{};
+    uint32 type{}, lang{};
+    std::string wire;
+    uint16 GetOpcode() const { return opcode; }
+    std::size_t size() const { return bytes.size(); }
+    void rpos(std::size_t n) { pos = n; }
+    template<class T> void put(T n)
+    {
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            bytes.push_back(static_cast<uint8>(n >> (8*i)));
+    }
+    template<class T> T read()
+    {
+        T result = 0;
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            result |= static_cast<T>(bytes.at(pos++)) << (8*i);
+        return result;
+    }
+    WorldPacket& operator>>(ObjectGuid& guid) { guid.value = read<std::uint64_t>(); return *this; }
+    WorldPacket& operator>>(uint32& n) { n = read<uint32>(); return *this; }
+};
+struct Player;
+struct WorldSession
+{
+    Player* player{};
+    bool headless{}, loading{}, logout{};
+    int security = SEC_GAMEMASTER;
+    std::vector<WorldPacket> packets;
+    Player* GetPlayer() const { return player; }
+    bool IsHeadless() const { return headless; }
+    bool PlayerLoading() const { return loading; }
+    bool PlayerLogout() const { return logout; }
+    int GetSecurity() const { return security; }
+    void SendPacket(WorldPacket const* p) { packets.push_back(*p); }
+};
+struct Group
+{
+    std::vector<ObjectGuid> members;
+    bool raid{}, bg{}, bf{};
+    bool IsMember(ObjectGuid guid) const
+    {
+        for (auto member : members) if (member == guid) return true;
+        return false;
+    }
+    bool isRaidGroup() const { return raid; }
+    bool isBGGroup() const { return bg; }
+    bool isBFGroup() const { return bf; }
+};
+struct Guild {};
+struct Channel {};
+struct Player
+{
+    ObjectGuid guid, divider{};
+    WorldSession* session;
+    Group* group{};
+    bool inWorld = true;
+    std::array<uint32,MAX_QUEST_LOG_SIZE> quests{};
+    Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
+    ObjectGuid GetGUID() const { return guid; }
+    ObjectGuid GetDivider() const { return divider; }
+    WorldSession* GetSession() const { return session; }
+    bool IsInWorld() const { return inWorld; }
+    Group* GetGroup() const { return group; }
+    uint32 GetQuestSlotQuestId(uint8 slot) const { return quests.at(slot); }
+};
+namespace ObjectAccessor
+{
+    inline std::map<ObjectGuid, Player*> players;
+    inline Player* FindPlayer(ObjectGuid g)
+    {
+        auto i = players.find(g);
+        return i != players.end() ? i->second : nullptr;
+    }
+}
+struct Config
+{
+    bool enabled = true, probe = true;
+    template<class T> T GetOption(char const* key, T fallback) const
+    {
+        if (std::string_view(key) == "AWQuestieForAll.Enabled") return enabled;
+        if (std::string_view(key) == "AWQuestieForAll.DevelopmentProbe") return probe;
+        return fallback;
+    }
+};
+inline Config config;
+inline auto* sConfigMgr = &config;
+struct World
+{
+    bool addon = true;
+    bool getBoolConfig(int) const { return addon; }
+};
+inline World world;
+inline auto* sWorld = &world;
+inline std::vector<std::vector<std::string>> logs;
+template<class... T> void LOG_INFO(char const*, char const* fmt, T&&... args)
+{
+    auto& entry = logs.emplace_back();
+    entry.emplace_back(fmt);
+    auto append = [&](auto const& arg) {
+        std::ostringstream out;
+        out << arg;
+        entry.push_back(out.str());
+    };
+    (append(args), ...);
+    (void)append;
+}
+struct PlayerScript
+{
+    PlayerScript(char const*, std::initializer_list<int>) {}
+    virtual ~PlayerScript() = default;
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&) { return true; }
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Player*) { return true; }
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Group*) { return true; }
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Guild*) { return true; }
+    virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Channel*) { return true; }
+};
+struct ServerScript
+{
+    ServerScript(char const*, std::initializer_list<int>) {}
+    virtual ~ServerScript() = default;
+    virtual void OnPacketSent(WorldSession*, WorldPacket const&) {}
+};
+struct WorldScript
+{
+    WorldScript(char const*, std::initializer_list<int>) {}
+    virtual ~WorldScript() = default;
+    virtual void OnAfterConfigLoad(bool) {}
+    virtual void OnUpdate(uint32) {}
+};
+struct ChatHandler
+{
+    static void BuildChatPacket(WorldPacket& p, uint32 type, uint32 lang,
+        Player const* from, Player const* to, std::string_view wire)
+    {
+        p.from = from->GetGUID(); p.to = to->GetGUID();
+        p.type = type; p.lang = lang; p.wire = wire;
+    }
+};
