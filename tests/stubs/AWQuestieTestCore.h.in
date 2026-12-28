@@ -11,10 +11,13 @@
 using uint8 = std::uint8_t;
 using uint16 = std::uint16_t;
 using uint32 = std::uint32_t;
+using int32 = std::int32_t;
 using ObjectGuid = std::uint64_t;
 constexpr uint16 MAX_QUEST_LOG_SIZE = 25;
 constexpr uint8 QUEST_OBJECTIVES_COUNT = 4, QUEST_ITEM_OBJECTIVES_COUNT = 6;
-constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT = 4;
+constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT = 4,
+    QUEST_SPECIAL_FLAGS_DELIVER=8, QUEST_SPECIAL_FLAGS_SPEAKTO=16,
+    QUEST_SPECIAL_FLAGS_PLAYER_KILL=32, QUEST_SPECIAL_FLAGS_TIMED=64;
 enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED, QUEST_STATUS_REWARDED };
 enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, CHAT_MSG_PARTY_LEADER, CHAT_MSG_RAID };
 enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
@@ -31,6 +34,18 @@ struct Quest
     uint32 GetPlayersSlain() const { return playersSlain; }
     uint32 GetRepObjectiveFaction() const { return rep1; }
     uint32 GetRepObjectiveFaction2() const { return rep2; }
+    int32 repValue1=0, repValue2=0, zone=0, level=10;
+    uint32 timeAllowed=0, questFlags=0, method=1;
+    bool repeatable=false, seasonal=false;
+    int32 GetRepObjectiveValue() const { return repValue1; }
+    int32 GetRepObjectiveValue2() const { return repValue2; }
+    int32 GetZoneOrSort() const { return zone; }
+    int32 GetQuestLevel() const { return level; }
+    uint32 GetFlags() const { return questFlags; }
+    uint32 GetQuestMethod() const { return method; }
+    uint32 GetTimeAllowed() const { return timeAllowed; }
+    bool IsRepeatable() const { return repeatable; }
+    bool IsSeasonal() const { return seasonal; }
     int money = 0;
     int GetRewOrReqMoney() const { return money; }
     std::string GetTitle() const { return "Test quest"; }
@@ -60,6 +75,7 @@ struct WorldSession
     bool headless{}, loading{}, logout{};
     unsigned security = SEC_GAMEMASTER;
     std::vector<WorldPacket> packets;
+    std::vector<std::string> traces;
     Player* GetPlayer() const { return player; }
     bool IsHeadless() const { return headless; }
     bool PlayerLoading() const { return loading; }
@@ -69,7 +85,7 @@ struct WorldSession
 };
 struct Group
 {
-    struct MemberSlot { ObjectGuid guid; };
+    struct MemberSlot { ObjectGuid guid; std::string name{}; };
     std::vector<MemberSlot> members;
     bool raid{}, bg{}, bf{};
     ObjectGuid guid = 100;
@@ -90,9 +106,28 @@ struct QuestStatusData
 {
     QuestStatus Status;
     std::array<uint16,QUEST_ITEM_OBJECTIVES_COUNT> ItemCount{};
+    std::array<uint16,QUEST_OBJECTIVES_COUNT> CreatureOrGOCount{};
+    uint32 Timer=0;
+    uint16 PlayerCount=0;
+    bool Explored=false;
     QuestStatusData(QuestStatus value = QUEST_STATUS_NONE) : Status(value) {}
 };
 using QuestStatusMap = std::map<uint32,QuestStatusData>;
+struct FactionEntry { uint32 ID; };
+struct FactionStore
+{
+    std::map<uint32,FactionEntry> entries;
+    FactionEntry const* LookupEntry(uint32 id) const
+    { auto it=entries.find(id); return it==entries.end()?nullptr:&it->second; }
+};
+inline FactionStore sFactionStore;
+struct ReputationMgr
+{
+    std::map<uint32,int32> values;
+    int32 const* GetState(FactionEntry const* entry) const
+    { auto it=values.find(entry->ID); return it==values.end()?nullptr:&it->second; }
+    int32 GetReputation(FactionEntry const* entry) const { return values.at(entry->ID); }
+};
 struct Player
 {
     ObjectGuid guid;
@@ -103,6 +138,13 @@ struct Player
     std::array<uint16,MAX_QUEST_LOG_SIZE> counts{};
     std::array<std::array<uint16,QUEST_OBJECTIVES_COUNT>,MAX_QUEST_LOG_SIZE> extraCounts{};
     QuestStatusMap status;
+    std::array<uint32,MAX_QUEST_LOG_SIZE> slotStates{}, slotTimes{};
+    ReputationMgr reputation;
+    uint32 money=0;
+    uint32 GetQuestSlotState(uint16 slot) const {return slotStates.at(slot);}
+    uint32 GetQuestSlotTime(uint16 slot) const {return slotTimes.at(slot);}
+    ReputationMgr const& GetReputationMgr() const {return reputation;}
+    bool HasEnoughMoney(uint32 amount) const {return money>=amount;}
     Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
     ObjectGuid GetGUID() const { return guid; }
     WorldSession* GetSession() const { return session; }
@@ -184,9 +226,9 @@ struct ChatHandler
     explicit ChatHandler(WorldSession* s = nullptr) : session(s) {}
     WorldSession* session;
     WorldSession* GetSession() { return session; }
-    Player* getSelectedPlayer() { return nullptr; }
-    void SendSysMessage(char const*) {}
-    template<class... Args> void PSendSysMessage(char const*, Args&&...) {}
+    Player* getSelectedPlayer() { return session ? session->GetPlayer() : nullptr; }
+    void SendSysMessage(char const* fmt) { if (session) session->traces.emplace_back(fmt); }
+    template<class... Args> void PSendSysMessage(char const* fmt, Args&&...) { if (session) session->traces.emplace_back(fmt); }
     static void BuildChatPacket(WorldPacket& p, ChatMsg type, int,
         ObjectGuid sender, ObjectGuid receiver, std::string_view msg, uint8)
     { p = {type, sender, receiver, std::string(msg)}; }

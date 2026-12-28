@@ -504,3 +504,130 @@ synthetic diagnostics remain headless-only and blocked during AutoSync.
    disable, core addon-channel disable, and rejection of malformed/non-
    party requests. Native client UI and actual wire timing still require
    Bloodworks validation.
+
+## QFA.4 native authoritative catalogue and conditions
+
+QFA.4 extends the common, immutable server-native value state before adding
+AWQ catalogue transport. It does **not** extend the standard Questie
+projection, change the accepted QFA.3 request path, send new AWQ messages,
+calculate a Questie-compatible percentage, or accept/abandon quests.
+The original technical design stages native state (QFA.4), then read-only
+AWQP transport (QFA.5); this preserves that independently testable boundary.
+
+Every occupied quest slot is retained, including unsupported or unknown
+templates, incomplete/complete/failed quests, repeatables and quests with
+no tracked conditions. The active status row supplies the native lifecycle
+independently of any calculated satisfaction. An occupied slot with no row
+has unknown native lifecycle, even if `GetQuestStatus` has historical
+reward information. The accepted legacy projection continues to use its
+existing `GetQuestStatus`, quest slot counters and actual item counters.
+Both are preserved in the common value model; do not substitute one for
+the other or use native slot index as Questie's objective index. Until
+AWQP transport consumes full captures, standard compatibility polling
+explicitly skips additional metadata and native condition reads. The
+`nativeCaptured` marker prevents that compatibility-only value from
+being mistaken for a known empty native condition list.
+
+Native condition keys use the condition kind and original source slot
+(zero-based); targets are entity IDs where applicable. Conditions are
+not necessarily Questie regular objectives. Collected values:
+
+| Condition | Data source |
+|---|---|
+| Creature, gameobject, talk/cast credit | Active status `CreatureOrGOCount`, signed template identity, flag evidence; original quest-slot counter retained separately for standard Questie |
+| Item | Active status `ItemCount`, template ID and required count |
+| Exploration/event | Template exploration/event flag; `Explored` as 0 or 1, not a guessed creature/location ID |
+| Player kills | `PlayerCount` and template required count, with native special flag |
+| Reputation | Both faction slots, signed thresholds and actual signed standing; missing DBC faction or recorded state is unknown, not fabricated zero |
+| Required money | Absolute required copper and `HasEnoughMoney`; actual wallet never retained or printed |
+| Timer | Template configured seconds converted to ms, status `Timer` remaining ms, raw slot deadline/sentinel separately; running condition only if active status incomplete |
+| No conditions | Explicit empty array, active lifecycle still separate |
+
+Malformed/flag-inconsistent counted rows retain raw counters but do not
+claim satisfaction. Event and timed values are unknown without the active
+row, not zero. Raw reputation can be negative and valid; no ratio is
+implied by signed thresholds. A reward amount is not a required-money
+condition. A timer is not an accumulating quest objective. Readiness is
+core active `COMPLETE`, not a calculation of condition satisfaction or
+proof every reward/turn-in eligibility predicate will pass. No mutating
+eligibility, SQL, inventory modifications, or quest calls are used.
+The second reputation threshold is collected as declared even though the
+pinned core's `CanCompleteQuest` directly checks the first threshold only;
+separate reputation-change/eligibility paths exist. Neither rep condition
+or timer is used to manufacture a lifecycle. `GetQuestSlotTime` is raw
+core time (including failure sentinel 1); use status Timer for remaining
+ms and separate actual lifecycle to interpret it.
+
+`CollectCatalogue` returns the ready viewer's own log even when solo,
+followed by all current ordinary-party roster members. A ready peer with
+no active quests is distinguishable from an unavailable peer: the latter
+retains roster identity only, with absent log state. No stale progress or
+unknown holder removal reason is inferred. Raids/BG/BF remain out of scope
+for peer collection. Observed abandon/turn-in and reaccept naturally
+produce fresh actual active log state; persistent acceptance tokens and
+removal reason classification are deferred to the versioned protocol
+stage (a poll alone cannot distinguish an identical reaccept between ticks).
+Metadata collection includes numeric zone/sort, level, flags/method and
+repeatable/seasonal; localized names/descriptions and Questie-equivalent
+normalization belong to QFA.5. No Questie DB is needed for native state.
+
+No configuration changes. Startup:
+
+```text
+AWQuestieForAll QFA.4 v1.0 initialised - native quest catalogue and conditions
+```
+
+Two GM-only diagnostics, enabled by the existing master switch, use the
+world-thread inspection queue. They revalidate live readiness and party
+membership at execution and never send a synthetic or actual addon packet
+or change a publication cache. The existing `.awqp inspect` still tests
+standard Questie projection only.
+
+- `.awqp catalogue` — list active IDs for self and every current ordinary
+  party member (including peer-only quests); mark unavailable roster
+  members explicitly rather than pretending their logs are empty.
+- `.awqp state QUEST_ID` — clear your target for self, or select a ready
+  human/bot party member. Prints native lifecycle, template/status-row
+  availability, metadata, condition kind/slot/target, actual, required and
+  condition satisfaction. No target outside current party is allowed.
+  A missing quest is reported as not in the active log, not rewarded.
+
+### Bloodworks QFA.4 acceptance
+
+1. Use Shooter, Pally, and Alt as before. Run `.awqp catalogue` and compare
+   the IDs for each character with their actual quest logs. Leave a quest
+   only on Alt and verify the catalogue retains it. Test solo Shooter or
+   Pally if convenient; the catalogue should still include the own log.
+2. Use Elwynn Forest quest 62, The Fargodeep Mine, an exploration/event
+   quest. Accept on one or more characters but do not enter the mine yet.
+   Select each and run `.awqp state 62`. Expect `exploration/event`,
+   `actual=0 required=1 satisfied=no`, lifecycle `incomplete`, and no
+   fabricated mob/item. Enter/explore the mine on one character and run
+   again; expect actual=1 and lifecycle complete if the core awards
+   completion. Compare independent states if party credit is awarded to
+   more than one player; use real observed quest status, not assumed credit.
+3. Inspect a delivery-only/no-objective quest if available, e.g. previously
+   tested Rest and Relaxation (2158) if not already turned in. Expect zero
+   conditions with actual lifecycle (may be complete immediately). Complete
+   or abandon one quest and check `.awqp catalogue` no longer lists it for
+   that source while other holders remain. The state command should report
+   not in active log, not claim a reward.
+4. Inspect Protect the Frontier (52) with differing Prowler/bear progress,
+   and Kobold Candles (60) if available. Native counts should match actual
+   log; legacy `.awqp inspect` and tooltips must continue to work. No
+   exploration tooltip is newly added by QFA.4.
+5. Log Alt out and run `.awqp catalogue`; if still on the party roster,
+   Alt should be unavailable, otherwise absent. Resummon; current active
+   state returns. Select a character outside the party and verify the new
+   state command refuses access. Test self state after clearing target.
+6. PvP, reputation, money, failure/timer, mixed and repeatable reaccept
+   are covered by simulated native-state tests; live validation of these
+   less convenient quests may be deferred to quarterly acceptance. Do not
+   use a GM quest mutation to manufacture a genuine completion test.
+
+The QFA.4 adapter deliberately creates mismatching status/slot counters,
+unknown status/template/faction cases, signed standing, zero and missing
+timers, failed and reaccepted quests, malformed count flags, unavailable
+roster entries and own-only logs. Existing QFA.0--3 suites still run,
+including Questie's real callback and 30,000 legacy compatibility cases.
+Native compilation and client observations remain required on Bloodworks.

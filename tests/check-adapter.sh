@@ -5,7 +5,7 @@ module=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$module/tests/stubs/AWQuestieTestCore.h.in" "$tmp/AWQuestieTestCore.h"
-for header in Chat ChatCommand Config Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr CommandScript WorldScript PlayerScript; do
+for header in Chat ChatCommand Config DBCStores ReputationMgr Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr CommandScript WorldScript PlayerScript; do
     printf '#include "AWQuestieTestCore.h"\n' > "$tmp/$header.h"
 done
 build_run() {
@@ -20,3 +20,5 @@ build_run
 "$tmp/multi-adapter"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/party-adapter.cpp.in" -o "$tmp/party-adapter"
 "$tmp/party-adapter"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/native-state.cpp.in" -o "$tmp/native-state"
+"$tmp/native-state"

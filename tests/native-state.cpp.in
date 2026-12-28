@@ -1,0 +1,123 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+#include <limits>
+
+int main()
+{
+    using namespace AWQuestie;
+    WorldSession hs, bs, gs, os;
+    bs.headless=true;
+    Player human(1,&hs), bot(2,&bs), guest(3,&gs), outsider(4,&os);
+    Group group;
+    group.members={{1,"Human"},{2,"Bot"},{3,"Guest"},{5,"Offline"}};
+    for (auto* p:{&human,&bot,&guest}) p->group=&group;
+    for (auto* p:{&human,&bot,&guest,&outsider}) ObjectAccessor::players.emplace(p->guid,p);
+    sessionMgr.sessions={{1,&hs},{3,&gs},{4,&os}};
+    auto empty=[] { Quest q; q.RequiredNpcOrGo={}; q.RequiredNpcOrGoCount={}; q.flags=0; return q; };
+    auto add=[&](Player& p,uint16 slot,uint32 id,Quest const& q) {
+        objectMgr.quests.emplace(id,q); p.quests[slot]=id; p.status.emplace(id,QUEST_STATUS_INCOMPLETE);
+    };
+    auto event=empty(); event.flags=QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT; event.zone=12; event.level=7;
+    add(bot,2,62,event);
+    auto delivery=empty(); delivery.zone=-123; delivery.questFlags=8;
+    add(bot,3,2158,delivery); bot.status.at(2158).Status=QUEST_STATUS_COMPLETE;
+    auto mix=event; mix.flags |= QUEST_SPECIAL_FLAGS_DELIVER | QUEST_SPECIAL_FLAGS_CAST | QUEST_SPECIAL_FLAGS_SPEAKTO;
+    mix.RequiredNpcOrGo={0,-123,456,0}; mix.RequiredNpcOrGoCount={0,2,3,0};
+    mix.RequiredItemId[5]=772; mix.RequiredItemCount[5]=8;
+    add(bot,5,9001,mix);
+    bot.status.at(9001).CreatureOrGOCount={0,1,2,0}; bot.status.at(9001).ItemCount[5]=4;
+    bot.extraCounts[5]={0,0,3,0}; // client-facing counter intentionally differs from native status
+    auto extras=empty(); extras.flags=QUEST_SPECIAL_FLAGS_PLAYER_KILL | QUEST_SPECIAL_FLAGS_TIMED;
+    extras.playersSlain=4; extras.rep1=72; extras.rep2=76; extras.repValue1=-100; extras.repValue2=0;
+    extras.money=-250; extras.timeAllowed=60; extras.repeatable=true;
+    add(bot,7,9002,extras); bot.status.at(9002).PlayerCount=2; bot.status.at(9002).Timer=42000;
+    bot.slotTimes[7]=123456789; bot.slotStates[7]=4;
+    sFactionStore.entries={{72,{72}},{76,{76}}}; bot.reputation.values={{72,-50},{76,0}}; bot.money=249;
+    auto malformed=empty(); malformed.RequiredNpcOrGoCount[3]=2;
+    malformed.RequiredItemId[1]=123; malformed.RequiredItemCount[1]=0;
+    add(bot,9,9003,malformed);
+    auto missing=extras; missing.flags |= QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT; missing.rep1=999;
+    add(bot,10,9004,missing); bot.status.erase(9004);
+    bot.quests[11]=9005; // missing template but real status row
+    bot.status.emplace(9005,QUEST_STATUS_FAILED);
+    auto hugeMoney=empty(); hugeMoney.money=std::numeric_limits<int32>::min(); add(bot,12,9006,hugeMoney);
+    bot.money=249;
+    auto own=empty(); add(human,0,100,own);
+    auto state=CollectCharacter(&bot);
+    auto compat=CollectCharacter(&bot, StateDetail::Compatibility);
+    assert(compat.quests.size()==state.quests.size());
+    for (std::size_t i=0;i<compat.quests.size();++i)
+    {
+        assert(compat.quests[i].counted==state.quests[i].counted);
+        assert(!compat.quests[i].nativeCaptured && compat.quests[i].conditions.empty() && state.quests[i].nativeCaptured);
+    }
+    assert(state.quests.size()==8);
+    auto const& e=state.quests[0];
+    assert(e.templateKnown && e.statusRowKnown && e.activeLifecycle==QuestLifecycle::Incomplete && e.zoneOrSort==12 && e.questLevel==7);
+    assert((e.conditions==std::vector<NativeCondition>{{ConditionKind::ExplorationEvent,0,0,1,0,false}}));
+    auto const& d=state.quests[1];
+    assert(d.conditions.empty() && d.activeLifecycle==QuestLifecycle::Complete && d.zoneOrSort==-123 && d.questFlags==8);
+    auto const& m=state.quests[2];
+    assert((m.conditions==std::vector<NativeCondition>{{ConditionKind::ObjectCredit,1,123,2,1,false},
+        {ConditionKind::CreatureCredit,2,456,3,2,false},{ConditionKind::Item,5,772,8,4,false},
+        {ConditionKind::ExplorationEvent,0,0,1,0,false}}));
+    assert(m.counted[0].done==0 && m.counted[1].done==3); // legacy preserved
+    auto const& x=state.quests[3];
+    assert(x.repeatable && x.timed && x.playerKill && x.rawSlotTime==123456789 && x.rawSlotState==4);
+    assert((x.conditions==std::vector<NativeCondition>{{ConditionKind::PlayerKills,0,0,4,2,false},
+        {ConditionKind::Reputation,0,72,-100,-50,true},{ConditionKind::Reputation,1,76,0,0,true},
+        {ConditionKind::RequiredMoney,0,0,250,std::nullopt,false},{ConditionKind::Timer,0,0,60000,42000,true}}));
+    assert(!state.quests[4].conditions[0].satisfied && !state.quests[4].conditions[1].satisfied);
+    auto const& unknown=state.quests[5];
+    assert(!unknown.statusRowKnown && unknown.activeLifecycle==QuestLifecycle::Unknown);
+    assert(!unknown.conditions[0].actual && !unknown.conditions[0].satisfied); // event unknown, not zero
+    assert(!unknown.conditions[1].actual && !unknown.conditions[1].satisfied); // PvP unknown
+    assert(!unknown.conditions[2].actual && !unknown.conditions[2].satisfied); // invalid faction
+    assert(unknown.conditions[3].actual==0 && unknown.conditions[3].satisfied==true);
+    assert(!unknown.conditions.back().actual && !unknown.conditions.back().satisfied); // timer unknown
+    assert(!state.quests[6].templateKnown && state.quests[6].statusRowKnown && state.quests[6].activeLifecycle==QuestLifecycle::Failed);
+    assert(state.quests[7].conditions[0].required==2147483648LL && !state.quests[7].conditions[0].actual);
+    // Event completion and native count changes; lifecycle remains independent.
+    bot.status.at(62).Explored=true; bot.status.at(62).Status=QUEST_STATUS_COMPLETE;
+    bot.status.at(9001).Explored=true; bot.status.at(9001).ItemCount[5]=5;
+    bot.reputation.values.erase(76); bot.money=250;
+    bot.status.at(9002).Timer=0; bot.status.at(9002).Status=QUEST_STATUS_FAILED; bot.slotTimes[7]=1;
+    auto after=CollectCharacter(&bot);
+    assert(after.quests[0].conditions[0].satisfied==true && after.quests[0].activeLifecycle==QuestLifecycle::Complete);
+    assert(after.quests[2].conditions.back().satisfied==true && after.quests[2].activeLifecycle==QuestLifecycle::Incomplete);
+    assert(after.quests[3].activeLifecycle==QuestLifecycle::Failed && after.quests[3].rawSlotTime==1);
+    assert(!after.quests[3].conditions[2].actual && !after.quests[3].conditions[2].satisfied);
+    assert(after.quests[3].conditions[3].satisfied==true && !after.quests[3].conditions[3].actual);
+    assert(after.quests[3].conditions[4].actual==0 && !after.quests[3].conditions[4].satisfied);
+    assert(e.conditions[0].actual==0 && x.conditions[4].actual==42000); // immutable values
+    // Observed remove and repeatable reaccept is fresh actual state, not a
+    // historical completion. No per-acceptance token is invented yet.
+    bot.quests[7]=0; bot.status.erase(9002);
+    assert(CollectCharacter(&bot).quests.size()==7);
+    bot.quests[7]=9002; bot.status.emplace(9002,QUEST_STATUS_INCOMPLETE); bot.status.at(9002).Timer=60000;
+    auto reaccepted=CollectCharacter(&bot).quests[3];
+    assert(reaccepted.id==9002 && reaccepted.activeLifecycle==QuestLifecycle::Incomplete && reaccepted.conditions[0].actual==0);
+    // Full own and party-only catalogue including empty and unavailable roster.
+    auto cat=CollectCatalogue(&human);
+    assert(cat.size()==4 && cat[0].guid==1 && cat[0].state->quests[0].id==100);
+    assert(cat[1].guid==2 && cat[1].state->quests.size()==8 && cat[2].state->quests.empty());
+    assert(cat[3].guid==5 && !cat[3].state && cat[3].name=="Offline");
+    bot.group=nullptr; assert(!CollectCatalogue(&human)[1].state); bot.group=&group;
+    group.raid=true; assert(CollectCatalogue(&human).size()==1); group.raid=false;
+    group.bg=true; assert(CollectCatalogue(&human).size()==1); group.bg=false;
+    group.bf=true; assert(CollectCatalogue(&human).size()==1); group.bf=false;
+    human.group=nullptr; assert(CollectCatalogue(&human).size()==1); human.group=&group;
+    assert(CollectCatalogue(&bot).empty());
+    // Diagnostics, including own state, cannot deliver any addon packets.
+    RequestInspect(1,1,100,true); RunInspections(); assert(!hs.traces.empty() && hs.packets.empty());
+    hs.traces.clear(); RequestInspect(1,2,62,true); RunInspections();
+    assert(hs.traces.size()>=4 && hs.packets.empty() && gs.traces.empty());
+    hs.traces.clear(); RequestInspect(1,1,0,true,true); RunInspections();
+    assert(hs.traces.size()==5 && hs.packets.empty()); // common trace + 4 roster lines
+    hs.traces.clear(); RequestInspect(1,4,100,true); RunInspections();
+    assert(hs.traces.size()==2 && hs.packets.empty()); // scope rejection
+    hs.traces.clear(); hs.security=0; RequestInspect(1,2,62,true); RunInspections(); assert(hs.traces.empty());
+    assert(bot.status.size()==7 && !bot.status.contains(9004)); // no inserted missing row
+    std::cout<<"QFA.4 native catalogue: event/delivery/mixed and signed native counters, PvP, two reputations, money privacy, timer/failure, missing state, repeatable reaccept, self/roster/solo/unavailable, scoped non-mutating diagnostics passed\n";
+}
