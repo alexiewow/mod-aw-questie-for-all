@@ -179,9 +179,10 @@ inline WorldSessionMgr sessionMgr;
 inline auto* sWorldSessionMgr = &sessionMgr;
 struct Config
 {
-    bool enabled = true, automatic = true;
+    bool enabled = true, automatic = true, awqp = false;
     template<class T> T GetOption(char const* key, T) const
     {
+        if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
         return std::string_view(key) == "AWQuestieForAll.Enabled" ? enabled : automatic;
     }
 };

@@ -108,11 +108,12 @@ namespace ObjectAccessor
 }
 struct Config
 {
-    bool enabled = true, probe = true;
+    bool enabled = true, probe = true, awqp = false;
     template<class T> T GetOption(char const* key, T fallback) const
     {
         if (std::string_view(key) == "AWQuestieForAll.Enabled") return enabled;
         if (std::string_view(key) == "AWQuestieForAll.DevelopmentProbe") return probe;
+        if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
         return fallback;
     }
 };

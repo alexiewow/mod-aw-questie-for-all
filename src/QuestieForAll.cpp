@@ -1,4 +1,5 @@
 #include "AWQuestieWire.h"
+#include "AWQuestieProtocol.h"
 #include "AWQuestieRequest.h"
 #include "AWQuestieSync.h"
 #include "AWQuestieState.h"
@@ -319,6 +320,200 @@ namespace
         return result;
     }
 
+    // QFA.5a: AWQP is opt-in and independent of the standard projection.
+    namespace AP = AWQuestie::Protocol;
+    bool AWProtocolEnabled()
+    {
+        return Enabled() && sConfigMgr->GetOption<bool>("AWQuestieForAll.Protocol.AlexieWoW", false);
+    }
+
+    void SendAW(Player* recipient, std::string const& wire)
+    {
+        if (wire.size() > 240) return;
+        WorldPacket packet;
+        ChatHandler::BuildChatPacket(packet, CHAT_MSG_WHISPER, LANG_ADDON, recipient, recipient, wire);
+        recipient->GetSession()->SendPacket(&packet);
+    }
+
+    template<class T> std::string AWKnown(std::optional<T> const& value)
+    { return value ? std::to_string(*value) : "?"; }
+
+    struct AWView
+    {
+        AP::Records records;
+        AP::Records scope; // identity and availability only
+    };
+
+    AWView BuildAWView(Player* receiver)
+    {
+        AWView view;
+        for (auto const& member : CollectCatalogue(receiver))
+        {
+            auto guid = AP::GuidText(member.guid);
+            std::string key = "M" + guid;
+            auto* source = member.guid == receiver->GetGUID() ? receiver : ObjectAccessor::FindPlayer(member.guid);
+            std::string value = AP::Hex(member.name) + "," + (member.state ? "1" : "0") + "," +
+                (member.state && Ready(source) ? (source->GetSession()->IsHeadless() ? "B" : "H") : "?");
+            view.records[key] = value;
+            view.scope[key] = value;
+            if (!member.state) continue;
+            for (auto const& q : member.state->quests)
+            {
+                std::string title;
+                if (auto const* tmpl = sObjectMgr->GetQuestTemplate(q.id))
+                    title = tmpl->GetTitle();
+                // Base title only in this increment. Localised metadata and
+                // exact Questie completion projection are a separate gate.
+                if (title.size() > 256) title.clear();
+                std::string row = std::to_string(static_cast<unsigned>(q.activeLifecycle)) + "," +
+                    std::to_string(q.logSlot) + "," + std::to_string(q.zoneOrSort) + "," +
+                    std::to_string(q.questLevel) + "," + std::to_string(q.questFlags) + "," +
+                    (q.templateKnown ? "1" : "0") + "," + (q.statusRowKnown ? "1" : "0") + "," + AP::Hex(title);
+                for (auto const& c : q.conditions)
+                    row += ";" + std::to_string(static_cast<unsigned>(c.kind)) + "," +
+                        std::to_string(c.slot) + "," + std::to_string(c.target) + "," +
+                        std::to_string(c.required) + "," + AWKnown(c.actual) + "," + AWKnown(c.satisfied);
+                view.records["Q" + guid + ":" + std::to_string(q.id)] = std::move(row);
+            }
+        }
+        return view;
+    }
+
+    class AWStreams
+    {
+        struct Stream
+        {
+            std::string nonce;
+            std::uint64_t epoch = 0;
+            uint32 seq = 0, cooldown = 0, idle = 0;
+            bool full = true;
+            AP::Records published, target, scope;
+            std::vector<std::string> frames;
+            std::size_t cursor = 0;
+            std::optional<AP::Request> request;
+        };
+        std::map<ObjectGuid, Stream> streams;
+        std::uint64_t epochCounter = 0;
+        ObjectGuid last{};
+        void Reset(Player* player, Stream& s)
+        {
+            s.epoch = ++epochCounter;
+            s.seq = 0;
+            s.full = true;
+            s.published.clear();
+            s.target.clear();
+            s.scope.clear();
+            s.frames.clear();
+            s.cursor = 0;
+            s.idle = 0;
+            SendAW(player, "AWQ\t1\tWELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch));
+        }
+    public:
+        void Poll()
+        {
+            auto [requests, logins] = AP::Inbox<ObjectGuid>::Take();
+            for (auto guid : logins) streams.erase(guid);
+            if (requests.empty() && streams.empty()) return;
+            bool channel = sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL);
+            bool active = AWProtocolEnabled() && channel;
+            std::map<ObjectGuid, Player*> online;
+            for (auto const& [account, session] : sWorldSessionMgr->GetAllSessions())
+                if (session && Human(session->GetPlayer()))
+                    online.emplace(session->GetPlayer()->GetGUID(), session->GetPlayer());
+            for (auto it = streams.begin(); it != streams.end(); )
+                if (!active || !online.contains(it->first))
+                {
+                    if (channel && online.contains(it->first))
+                        SendAW(online.at(it->first), "AWQ\t1\tDISABLED\t" + std::to_string(it->second.epoch));
+                    it = streams.erase(it);
+                }
+                else ++it;
+            if (!active) return;
+            for (auto& [guid, req] : requests)
+            {
+                if (!online.contains(guid)) continue;
+                auto it = streams.find(guid);
+                if (it == streams.end())
+                {
+                    if (req.type != AP::RequestType::Hello || streams.size() >= AP::MaxClients) continue;
+                    it = streams.try_emplace(guid).first;
+                }
+                if (req.type == AP::RequestType::Resync && req.nonce != it->second.nonce) continue;
+                it->second.request = std::move(req);
+            }
+            // Round-robin global and per-recipient budgets. Only value data is
+            // retained; every recipient and its scope are revalidated per poll.
+            std::size_t budget = 256;
+            std::vector<ObjectGuid> order;
+            for (auto it = streams.upper_bound(last); it != streams.end(); ++it) order.push_back(it->first);
+            for (auto it = streams.begin(); it != streams.upper_bound(last); ++it) order.push_back(it->first);
+            for (auto guid : order)
+            {
+                if (!budget) break;
+                last = guid;
+                auto& s = streams.at(guid);
+                auto* receiver = online.at(guid);
+                if (s.cooldown) --s.cooldown;
+                if (s.request && !s.cooldown)
+                {
+                    s.nonce = s.request->nonce;
+                    s.request.reset();
+                    Reset(receiver, s);
+                    s.cooldown = 2;
+                    --budget;
+                }
+                if (!s.epoch || !budget) continue;
+                auto view = BuildAWView(receiver);
+                if (!s.scope.empty() && view.scope != s.scope)
+                {
+                    // Never continue queued packets for a changed roster or
+                    // readiness scope. New epoch invalidates the old view.
+                    Reset(receiver, s);
+                    --budget;
+                }
+                s.scope = view.scope;
+                if (!budget) continue;
+                if (s.frames.empty())
+                {
+                    auto payload = AP::Serialize(view.records, s.published, s.full);
+                    if (!payload)
+                    {
+                        SendAW(receiver, "AWQ\t1\tERROR\t" + std::to_string(s.epoch) + "\tOVERSIZE");
+                        streams.erase(guid);
+                        --budget;
+                        continue;
+                    }
+                    if (s.full || !payload->empty())
+                    {
+                        s.frames = AP::Frame(*payload, s.epoch, ++s.seq, s.full);
+                        s.cursor = 0;
+                        s.target = std::move(view.records);
+                    }
+                }
+                if (!s.frames.empty())
+                {
+                    auto count = std::min<std::size_t>({32, budget, s.frames.size()-s.cursor});
+                    for (std::size_t i = 0; i < count; ++i)
+                        SendAW(receiver, s.frames[s.cursor++]);
+                    budget -= count;
+                    s.idle = 0;
+                    if (s.cursor == s.frames.size())
+                    {
+                        s.published = std::move(s.target);
+                        s.frames.clear();
+                        s.full = false;
+                    }
+                }
+                else if (++s.idle >= 10)
+                {
+                    SendAW(receiver, "AWQ\t1\tHEARTBEAT\t" + std::to_string(s.epoch) + "\t" + std::to_string(s.seq));
+                    --budget;
+                    s.idle = 0;
+                }
+            }
+        }
+    };
+
     // Preserve QP.4 single-objective compatibility; only expand when the
     // complete multi-objective shape matches the pinned Questie layout.
     // Inspection reports the same eligibility, progress, and rejection details
@@ -570,6 +765,8 @@ namespace
 
         void OnPlayerLogin(Player* player) override
         {
+            if (player && player->GetSession() && !player->GetSession()->IsHeadless())
+                AP::Inbox<ObjectGuid>::Login(player->GetGUID());
             if (AutoEnabled() && player && player->GetSession() && !player->GetSession()->IsHeadless())
                 RequestRefresh(player->GetGUID());
         }
@@ -593,6 +790,8 @@ namespace
                 reload ? "reloaded" : "initialised");
             LOG_INFO("module", "AWQuestieForAll QFA.4 v1.0 {} - native quest catalogue and conditions",
                 reload ? "reloaded" : "initialised");
+            LOG_INFO("module", "AWQuestieForAll QFA.5a v1.0 {} - AWQP read-only catalogue {}",
+                reload ? "reloaded" : "initialised", AWProtocolEnabled() ? "enabled" : "disabled");
         }
 
         void OnUpdate(uint32 diff) override
@@ -606,6 +805,7 @@ namespace
             }
             remaining = 1000; // coalesce slow ticks; never run a catch-up burst
             RunInspections();
+            awStreams.Poll();
             bool active = AutoEnabled();
             auto requests = TakeRefreshRequests();
             if (!active && recipients.empty())
@@ -700,6 +900,7 @@ namespace
         };
 
         uint32 remaining = 1000;
+        AWStreams awStreams;
         std::map<ObjectGuid, Recipient> recipients;
     };
 

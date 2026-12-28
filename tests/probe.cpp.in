@@ -59,6 +59,17 @@ int main()
     assert(ParsePing("AWQ\t1\tPING\t123456789012345678901234").size() == 24);
     assert(ParsePing("AWQ\t1\tPING\t1234567890123456789012345").empty());
 
+    config.awqp = true; config.probe = false; a.security = 0;
+    assert(!whisper("AWQ\t1\tHELLO\tvalid", &human, &other));
+    assert(!whisper("AWQ\t1\tHELLO\tvalid", &bot, &bot));
+    assert(!whisper("AWQ\t1\tWELCOME\tforged"));
+    auto [none, resets] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(none.empty() && resets.empty());
+    assert(!whisper("AWQ\t1\tHELLO\tvalid"));
+    auto [one, emptyResets] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(one.size()==1 && one.at(human.guid).nonce=="valid" && emptyResets.empty());
+    config.awqp=false; config.probe=true; a.security=SEC_GAMEMASTER;
+
     auto details = [](ObjectGuid recipient, ObjectGuid sharer, uint32 quest)
     {
         WorldPacket p;

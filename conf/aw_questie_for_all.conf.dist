@@ -15,3 +15,8 @@ AWQuestieForAll.AutoSync = 0
 # The PING/PONG probe also requires the core addon channel.
 # Development realms only. Does not accept or abandon any quest.
 AWQuestieForAll.DevelopmentProbe = 0
+
+# QFA.5a read-only AlexieWoW Quest Protocol (AWQ), opt-in per client HELLO.
+# Independent of AutoSync and DevelopmentProbe; requires Enabled and addon channels.
+# Enable on Bloodworks for protocol acceptance testing.
+AWQuestieForAll.Protocol.AlexieWoW = 0

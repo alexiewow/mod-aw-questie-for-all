@@ -22,3 +22,5 @@ build_run
 "$tmp/party-adapter"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/native-state.cpp.in" -o "$tmp/native-state"
 "$tmp/native-state"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-adapter.cpp.in" -o "$tmp/awqp-adapter"
+"$tmp/awqp-adapter"

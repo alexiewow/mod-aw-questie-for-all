@@ -1,0 +1,82 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+int main()
+{
+    using AP::Inbox;
+    config.awqp = true;
+    config.automatic = false;
+    WorldSession sa,sb,sc,sd;
+    Player a(1,&sa), b(2,&sb), c(3,&sc), d(4,&sd);
+    sb.headless=true;
+    Group g;
+    g.members={{1,"1"},{2,"2"},{3,"3"}};
+    a.group=b.group=c.group=&g;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd}};
+    Quest q;
+    q.flags=QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT;
+    q.RequiredNpcOrGo={}; q.RequiredNpcOrGoCount={};
+    objectMgr.quests[62]=q;
+    a.quests[0]=62; a.status[62]=QUEST_STATUS_COMPLETE; a.status[62].Explored=true;
+    b.quests[4]=62; b.status[62]=QUEST_STATUS_INCOMPLETE;
+    c.quests[0]=62; c.status[62]=QUEST_STATUS_INCOMPLETE;
+    d.quests[0]=62; d.status[62]=QUEST_STATUS_COMPLETE;
+    assert(AP::Parse("AWQ\t1\tHELLO\tvalid"));
+    assert(AP::Parse("AWQ\t1\tRESYNC\tvalid"));
+    for (auto invalid : {"AWQ\t2\tHELLO\ta","AWQ\t1\tHELLO\t","AWQ\t1\tHELLO\ta\tb","AWQ\t1\tABANDON\ta","AWQ\t1\tHELLO\tbad!"})
+        assert(!AP::Parse(invalid));
+    AWQuestieForAllWorld worldScript;
+    auto poll=[&]{worldScript.OnUpdate(1000);};
+    auto data=[&](WorldSession& s)
+    {
+        std::string out;
+        for (auto const& pkt:s.packets)
+        {
+            assert(pkt.from==s.player->guid && pkt.to==pkt.from && pkt.type==CHAT_MSG_WHISPER);
+            assert(pkt.wire.size()<=240);
+            out+=pkt.wire+"\n";
+        }
+        return out;
+    };
+    auto has=[](std::string const& s,std::string_view piece){return s.find(piece)!=std::string::npos;};
+    poll(); assert(sa.packets.empty());
+    Inbox<ObjectGuid>::Push(1,*AP::Parse("AWQ\t1\tHELLO\talpha"));
+    poll();
+    auto wire=data(sa);
+    assert(has(wire,"WELCOME\talpha\t1") && has(wire,"BEGIN\t1\t1\tF") && has(wire,"M1=31,1,H|") &&
+        has(wire,"M2=32,1,B|") && has(wire,"Q2:62=1,4") && has(wire,"Q1:62=2,0") &&
+        !has(wire,"M4=") && sb.packets.empty() && sc.packets.empty() && sd.packets.empty());
+    sa.packets.clear();
+    b.status[62].Explored=true; b.status[62].Status=QUEST_STATUS_COMPLETE;
+    a.quests[0]=0;
+    poll(); wire=data(sa);
+    assert(has(wire,"BEGIN\t1\t2\tD") && has(wire,"Q1:62=|") && has(wire,"Q2:62=2,4"));
+    sa.packets.clear(); poll(); assert(sa.packets.empty());
+    c.group=nullptr;
+    g.members.pop_back();
+    poll(); wire=data(sa);
+    assert(has(wire,"WELCOME\talpha\t2") && !has(wire,"M3=") && !has(wire,"Q3:"));
+    sa.packets.clear();
+    Inbox<ObjectGuid>::Push(1,*AP::Parse("AWQ\t1\tRESYNC\twrong"));
+    poll(); assert(sa.packets.empty());
+    Inbox<ObjectGuid>::Push(1,*AP::Parse("AWQ\t1\tRESYNC\talpha"));
+    poll(); assert(has(data(sa),"WELCOME\talpha\t3"));
+    sa.packets.clear();
+    config.awqp=false; poll(); assert(has(data(sa),"DISABLED\t3"));
+    config.awqp=true; sa.packets.clear(); poll(); assert(sa.packets.empty());
+    Inbox<ObjectGuid>::Push(4,*AP::Parse("AWQ\t1\tHELLO\tsolo"));
+    poll(); assert(has(data(sd),"M4=34,1,H") && !has(data(sd),"M1="));
+    sd.packets.clear();
+    AWQuestieRequestChat login;
+    login.OnPlayerLogin(&d);
+    poll(); assert(sd.packets.empty());
+    // Hard bounds and whole-transaction wire limits.
+    AP::Records large{{"M1",std::string(AP::MaxBytes,'a')}};
+    assert(!AP::Serialize(large,{},true));
+    auto frames=AP::Frame(std::string(AP::MaxBytes,'x'),UINT64_MAX,UINT32_MAX,true);
+    assert(frames.size()==AP::MaxChunks+2);
+    for(auto const& f:frames) assert(f.size()<=240);
+    assert(AP::Frame(std::string(AP::MaxBytes+1,'x'),1,1,true).empty());
+    std::cout<<"QFA.5a server adapter: opt-in, self/remote/solo, delta and exact removal, epoch scope reset, resync, disable, login reset, wire bounds passed\n";
+}

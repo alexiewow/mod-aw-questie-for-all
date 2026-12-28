@@ -631,3 +631,90 @@ timers, failed and reaccepted quests, malformed count flags, unavailable
 roster entries and own-only logs. Existing QFA.0--3 suites still run,
 including Questie's real callback and 30,000 legacy compatibility cases.
 Native compilation and client observations remain required on Bloodworks.
+
+## QFA.5a — read-only AWQP catalogue transport
+
+This increment enables the opt-in server-owned catalogue, independent of
+standard Questie and the GM probe. It is not the production QuestieLog addon.
+QFA.5b will add exact Questie completion parity, richer/localised metadata,
+and the remaining logical fields (instance/revision and explicit lifecycle
+reason). Until then a removed holder is only known to be absent, not
+necessarily rewarded or abandoned. No quest operations are implemented.
+
+### Development setup
+
+Enable `AWQuestieForAll.Enabled = 1` and
+`AWQuestieForAll.Protocol.AlexieWoW = 1` in the actual Bloodworks module/world
+configuration. Keep `AutoSync` as previously configured. DevelopmentProbe
+can be off. Build and restart. Copy the entire
+`tests/addon/AWQuestieProbe` directory to the 3.3.5a client's
+`Interface/AddOns/` folder, enable AWQuestieProbe, then log in or reload.
+No Questie dependency, GM permission or SavedVariables.
+
+- Expect `AWQ: F baseline 1: ... members, ... holdings`.
+- `/awq quest 62`: named character states and native conditions.
+- `/awq dump`: raw authoritative records, including own and party-only quests.
+- `/awq resync`: request a new full view, without altering quests.
+- Compare against the GM `.awqp catalogue` and `.awqp state 62`.
+- Complete or abandon a quest on one character: expect a delta and only
+  that character's holding changed/removed. Have a party member retain it.
+- Log Alt out and re-summon; expect a new full view on scope changes.
+- Reload the diagnostic addon on one human: other humans' view unaffected.
+- Disable Questie on a client and repeat; the diagnostic addon still works.
+- Test a solo non-GM character; only the character's own log is available.
+- Disable the AWQP config and restart/relog (or reload configuration if
+  available); diagnostic view must not continue to assert authoritative data.
+
+### Wire contract (development v1)
+
+ASCII `AWQ<TAB>1<TAB>TYPE<TAB>...`, entire wire <=240 bytes.
+Only authenticated self-whisper HELLO/RESYNC with a bounded nonce is accepted;
+other client AWQ messages are consumed. WELCOME echoes nonce and establishes
+a new decimal stream epoch; BEGIN carries epoch, seq, F/D, chunk count;
+CHUNK carries epoch, seq, one-based index and up to 160 opaque payload bytes;
+END carries epoch, seq and count. No partial application, rejects missing,
+duplicate or out-of-order chunks. HEARTBEAT carries epoch and committed seq.
+DISABLED and ERROR invalidate view. Unknown/unavailable data is not zero.
+
+Payload is a set of `key=value|` records. Empty value is a delta deletion.
+`M<guid>` = hex UTF-8 name, readiness bit, H/B/?.
+`Q<guid>:<questId>` = lifecycle ordinal, log slot, zone/sort, level, flags,
+template-known bit, status-row-known bit, hex base title; then zero or more
+semicolon-separated native conditions (kind ordinal, native slot, entity ID,
+required, actual or ?, satisfied 0/1/?). Enum ordinals are those in
+AWQuestieState.h. Money never includes actual wallet. GUIDs are decimal
+strings, not Lua numbers. No operation requests or percentages in this gate.
+
+Streams are opt-in; at most 256 streams and 256 coalesced pending requests,
+one forced reset per two polls, <=512 chunks per transaction, <=32 data frames
+per recipient/poll, <=256 frames per poll with round-robin scheduling.
+Oversize fails closed; no partial transaction. Scope/availability changes
+invalidate queued frames and start a fresh full baseline. Login/reset and
+disconnect clear the old stream. The client invalidates incomplete/gapped
+data and retries a bounded number of times; heartbeat loss expires authority.
+An ordinary party is limited to five members and 125 quest holdings.
+Collection remains per subscribed viewer for this gate; optimise shared
+collection and metadata caching before release load testing.
+
+### Tests
+
+```sh
+LUA=texlua bash tests/check-wire.sh /path/to/Questie-335
+bash tests/check-adapter.sh
+bash tests/check-probe.sh
+texlua tests/awqp-receive.lua "$PWD"
+```
+
+The adapter and Lua tests simulate transport and core APIs. A native build
+and WoW client acceptance remain required, particularly for message pacing
+and the self-whisper receiver under live traffic.
+
+### Separate quarterly work packages (not QFA.5a)
+
+- Party-aware bot quest retention: retain obsolete quests held by party
+  members, permit eligible party-offered quests, preserve normal cleanup
+  for unrelated quests, and correct stale status after abandonment.
+- Autonomous bot exploration credit: process native quest-related trigger
+  events based on a headless bot's own position/movement, independent of
+  its controller, for controlled and random bots. Investigate pinned hooks
+  and APIs first; no AzerothCore or mod-playerbots patches.

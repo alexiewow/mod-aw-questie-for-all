@@ -1,4 +1,5 @@
 // QFA.0: read-only development probes, not the production AW quest protocol.
+#include "AWQuestieProtocol.h"
 #include "Chat.h"
 #include "Config.h"
 #include "Group.h"
@@ -72,6 +73,18 @@ namespace
         {
             if (!Reserved(lang, msg))
                 return true;
+            // AWQP uses the same reserved prefix and self-whisper transport as
+            // the GM probe, but has its own gate and no GM requirement.
+            if (auto request = AWQuestie::Protocol::Parse(msg))
+            {
+                if (sConfigMgr->GetOption<bool>("AWQuestieForAll.Enabled", false) &&
+                    sConfigMgr->GetOption<bool>("AWQuestieForAll.Protocol.AlexieWoW", false) &&
+                    sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL) &&
+                    type == CHAT_MSG_WHISPER && player == receiver && ProbeReady(player) &&
+                    !player->GetSession()->IsHeadless())
+                    AWQuestie::Protocol::Inbox<ObjectGuid>::Push(player->GetGUID(), std::move(*request));
+                return false;
+            }
             if (!ProbeEnabled() || !sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL) ||
                 type != CHAT_MSG_WHISPER || player != receiver || !ProbeReady(player) ||
                 player->GetSession()->IsHeadless() || player->GetSession()->GetSecurity() < SEC_GAMEMASTER)
