@@ -24,7 +24,7 @@ int main()
     d.quests[0]=62; d.status[62]=QUEST_STATUS_COMPLETE;
     assert(AP::Parse("AWQ\t1\tHELLO\tvalid"));
     assert(AP::Parse("AWQ\t1\tRESYNC\tvalid"));
-    for (auto invalid : {"AWQ\t2\tHELLO\ta","AWQ\t1\tHELLO\t","AWQ\t1\tHELLO\ta\tb","AWQ\t1\tABANDON\ta","AWQ\t1\tHELLO\tbad!"})
+    for (auto invalid : {"AWQ\t3\tHELLO\ta","AWQ\t1\tHELLO\t","AWQ\t1\tHELLO\ta\tb","AWQ\t1\tABANDON\ta","AWQ\t1\tHELLO\tbad!"})
         assert(!AP::Parse(invalid));
     AWQuestieForAllWorld worldScript;
     auto poll=[&]{worldScript.OnUpdate(1000);};

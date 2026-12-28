@@ -18,7 +18,7 @@ local function hello(manual)
     invalidate()
     P.nonce, P.epoch, P.seq, P.retry = nonce(), nil, 0, false
     P.last = GetTime()
-    SendAddonMessage("AWQ", "1\tHELLO\t" .. P.nonce, "WHISPER", UnitName("player"))
+    SendAddonMessage("AWQ", "2\tHELLO\t" .. P.nonce, "WHISPER", UnitName("player"))
 end
 local function recover()
     invalidate()
@@ -36,10 +36,70 @@ local function hexdecode(s)
     if #s%2 ~= 0 or s:find("[^0-9a-f]") then return nil end
     return (s:gsub("..", function(x) return string.char(tonumber(x,16)) end))
 end
+local function decimal(s)
+    return s and #s<=20 and s:match("^[1-9]%d*$")
+end
 local function keytype(key)
     if key:match("^M%d+$") and #key <= 21 then return "M" end
-    local guid, id = key:match("^Q(%d+):(%d+)$")
-    if guid and #guid <= 20 and uint(id,4294967295) and id ~= "0" then return "Q", guid end
+    local id=key:match("^T(%d+)$")
+    if uint(id,4294967295) and id~="0" then return "T",nil,id end
+    local kind,guid,q = key:match("^([QR])(%d+):(%d+)$")
+    if guid and #guid <= 20 and uint(q,4294967295) and q ~= "0" then return kind,guid,q end
+end
+local function split(s, delimiter)
+    local result,start={},1
+    while true do
+        local pos=s:find(delimiter,start,true)
+        if not pos then result[#result+1]=s:sub(start); return result end
+        result[#result+1]=s:sub(start,pos-1)
+        start=pos+1
+    end
+end
+local function textfield(s,limit)
+    return s and (s=="?" or (#s<=limit*2 and hexdecode(s)~=nil))
+end
+local function textvalue(s)
+    return s=="?" and "(unavailable)" or hexdecode(s)
+end
+local function questrow(value)
+    local head,tail=value:match("^([^;]+)(.*)$")
+    if not head then return end
+    local h=split(head,",")
+    if #h~=10 or not decimal(h[1]) or not decimal(h[2]) or not uint(h[3],4) or not uint(h[4],24) or
+       not h[5]:match("^-?%d+$") or not h[6]:match("^-?%d+$") or not uint(h[7],4294967295) or
+       not h[8]:match("^[01]$") or not h[9]:match("^[01]$") or not textfield(h[10],256) then return end
+    local consumed,conditions=0,{}
+    for part in tail:gmatch(";([^;]+)") do
+        local c=split(part,",")
+        if #c~=7 or not uint(c[1],8) or not uint(c[2],5) or not uint(c[3],4294967295) or
+           not c[4]:match("^-?%d+$") or not (c[5]=="?" or c[5]:match("^-?%d+$")) or
+           not c[6]:match("^[01?]$") or not c[7]:match("^[RS?]$") or (c[1]=="7" and c[5]~="?") then return end
+        consumed=consumed+#part+1; conditions[#conditions+1]=c
+    end
+    if consumed~=#tail or #conditions>16 then return end
+    return h,conditions
+end
+local function metarow(value)
+    local head,tail=value:match("^([^;]+)(.*)$")
+    if not head then return end
+    local h=split(head,",")
+    if #h~=11 or not uint(h[1],255) or not uint(h[2],4294967295) or not uint(h[3],4294967295) or
+        not h[4]:match("^[01]$") or not h[5]:match("^[01]$") then return end
+    local limits={256,1024,2048,512,512,512}
+    for i,limit in ipairs(limits) do if not textfield(h[i+5],limit) then return end end
+    local consumed,labels=0,{}
+    for part in tail:gmatch(";([^;]+)") do
+        local c=split(part,",")
+        if #c~=4 or not uint(c[1],8) or not uint(c[2],5) or not uint(c[3],4294967295) or
+            not textfield(c[4],160) then return end
+        consumed=consumed+#part+1; labels[#labels+1]=c
+    end
+    if consumed~=#tail or #labels>16 then return end
+    return h,labels
+end
+local function removalrow(value)
+    local token,rev,reason=value:match("^(%d+),(%d+),([012])$")
+    if decimal(token) and decimal(rev) then return token,rev,reason end
 end
 local function apply(a)
     local data = table.concat(a.parts)
@@ -47,7 +107,7 @@ local function apply(a)
     if a.mode == "D" then for k,v in pairs(P.rows) do rows[k]=v end end
     local endpos = 0
     for key,value,stop in data:gmatch("([^|=]+)=([^|=]*)|()") do
-        if not keytype(key) or seen[key] or #value > 4096 then return nil end
+        if not keytype(key) or seen[key] or #value > (key:sub(1,1)=="T" and 16384 or 4096) then return nil end
         if endpos + #key + #value + 2 ~= stop - 1 then return nil end
         endpos, seen[key] = stop-1, true
         if #value == 0 then
@@ -59,51 +119,82 @@ local function apply(a)
         end
     end
     if endpos ~= #data then return nil end
-    local members, quests = 0, 0
+    local members,quests,metas,removals=0,0,0,0
+    local held={}
     for key,v in pairs(rows) do
-        local kind, guid = keytype(key)
-        if kind == "M" then
-            local name,ready,role = v:match("^([0-9a-f]*),([01]),([BH?])$")
-            if not name or not hexdecode(name) or (ready=="0" and role~="?") then return nil end
-            members = members+1
-        else
-            local member = rows["M"..guid]
-            if not member or not member:match(",1,[BH]$") then return nil end
-            local head, tail = v:match("^([^;]+)(.*)$")
-            local life,slot,zone,level,flags,tmpl,status,title = head:match(
-                "^(%d+),(%d+),(-?%d+),(-?%d+),(%d+),([01]),([01]),([0-9a-f]*)$")
-            if not uint(life,4) or not uint(slot,24) or not zone or not level or
-                not uint(flags,4294967295) or not tmpl or not status or #title>512 or not hexdecode(title) then return nil end
-            local consumed,conditions=0,0
-            for part in tail:gmatch(";([^;]+)") do
-                local kind,slot2,target,required,actual,satisfied=part:match(
-                    "^(%d+),(%d+),(%d+),(-?%d+),([^,]+),([01?])$")
-                if not uint(kind,8) or not uint(slot2,5) or not uint(target,4294967295) or not required or
-                    not (actual=="?" or actual:match("^-?%d+$")) or not satisfied then return nil end
-                if kind=="7" and actual~="?" then return nil end
-                consumed=consumed+#part+1; conditions=conditions+1
+        local kind,guid,id=keytype(key)
+        if kind=="M" then
+            local name,ready,role,class,caps=v:match("^([0-9a-f]*),([01]),([BH?]),([^,]+),(%d+)$")
+            if not name or not hexdecode(name) or caps~="0" or
+                (ready=="0" and (role~="?" or class~="?")) or
+                (ready=="1" and (role=="?" or not uint(class,255))) then return nil end
+            members=members+1
+        elseif kind=="Q" then
+            local member=rows["M"..guid]
+            if not member or not member:match(",1,[BH],%d+,0$") then return nil end
+            local h=questrow(v)
+            if not h then return nil end
+            local old=P.rows[key] and questrow(P.rows[key])
+            if a.mode=="D" and old and seen[key] then
+                if h[1]==old[1] then
+                    if not newer(h[2],old[2]) then return nil end
+                else
+                    local r=rows["R"..guid..":"..id]
+                    if not r or removalrow(r)~=old[1] or not newer(h[1],old[1]) then return nil end
+                end
             end
-            if consumed~=#tail or conditions>16 then return nil end
-            quests=quests+1
+            held[id]=true; quests=quests+1
+        elseif kind=="R" then
+            local token,revision,reason=removalrow(v)
+            if not token or a.mode=="F" then return nil end
+            if seen[key] then
+                local old=P.rows["Q"..guid..":"..id]
+                local h=old and questrow(old)
+                if not h or h[1]~=token or h[2]~=revision then return nil end
+                local current=rows["Q"..guid..":"..id]
+                local ch=current and questrow(current)
+                if current and (not ch or ch[1]==token) then return nil end
+            end
+            removals=removals+1
+        elseif kind=="T" then
+            if not metarow(v) then return nil end
+            metas=metas+1
+        else return nil end
+    end
+    for key in pairs(rows) do
+        local kind,_,id=keytype(key)
+        if kind=="T" and not held[id] then return nil end
+    end
+    -- Every withdrawn holding in a delta has an explicit removal observation.
+    if a.mode=="D" then
+        for key, old in pairs(P.rows) do
+            local kind,guid,id=keytype(key)
+            if kind=="Q" and not rows[key] then
+                local r=rows["R"..guid..":"..id]
+                if not r or removalrow(r)~=questrow(old)[1] then return nil end
+            end
         end
     end
-    if members < 1 or members > 5 or quests > 125 then return nil end
+    if members<1 or members>5 or quests>125 or metas>1 or removals>125 then return nil end
     return rows
 end
 function P.Receive(prefix, msg, channel, sender)
     if prefix ~= "AWQ" or channel ~= "WHISPER" or sender ~= UnitName("player") or #msg > 236 then return end
-    local n,e = msg:match("^1\tWELCOME\t([%w_-]+)\t(%d+)$")
+    local n,e = msg:match("^2\tWELCOME\t([%w_-]+)\t(%d+)$")
     if n then
         if n ~= P.nonce or #e > 20 or e == "0" or not newer(e,P.epoch) then return end
         invalidate()
         P.epoch, P.seq, P.last, P.retry = e, 0, GetTime(), false
         return
     end
-    local kind, epoch, rest = msg:match("^1\t([A-Z]+)\t(%d+)\t?(.*)$")
+    local kind, epoch, rest = msg:match("^2\t([A-Z_]+)\t(%d+)\t?(.*)$")
     if not kind or epoch ~= P.epoch then return end
     if kind == "DISABLED" or kind == "ERROR" then
         invalidate(); P.epoch=nil; P.retry=false; P.tries=3
         say(kind .. " " .. rest); return
+    end
+    if kind == "META_DENIED" then
+        say("Metadata unavailable for quest "..rest); return
     end
     if kind == "HEARTBEAT" then
         if uint(rest,4294967295) ~= P.seq or not P.valid then recover() else P.last=GetTime() end
@@ -132,9 +223,21 @@ function P.Receive(prefix, msg, channel, sender)
         if not a or uint(tail,MAX_CHUNKS)~=a.count or #a.parts~=a.count then recover(); return end
         local rows=apply(a)
         if not rows then recover(); return end
+        local prior=P.rows
         P.rows, P.seq, P.valid, P.assembly, P.last, P.tries, P.retry=rows,seq,true,nil,GetTime(),0,false
         local m,q=0,0
-        for k in pairs(rows) do if k:sub(1,1)=="M" then m=m+1 else q=q+1 end end
+        local reasons={["0"]="unknown",["1"]="rewarded",["2"]="abandoned"}
+        for key,value in pairs(rows) do
+            local kind,guid,id=keytype(key)
+            if kind=="M" then m=m+1
+            elseif kind=="Q" then q=q+1
+            elseif kind=="R" and prior[key]~=value then
+                local token,_,reason=removalrow(value)
+                local member=rows["M"..guid] or prior["M"..guid]
+                local name=member and hexdecode(member:match("^([0-9a-f]*),")) or guid
+                say("Removed "..name.." quest "..id.." instance "..token.." ("..reasons[reason]..")")
+            elseif kind=="T" and prior[key]~=value then say("Metadata ready: /awq show "..id) end
+        end
         say(a.mode .. " baseline " .. seq .. ": " .. m .. " members, " .. q .. " holdings")
     end
 end
@@ -168,21 +271,34 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             local guid,q=key:match("^Q(%d+):(%d+)$")
             if q==id then
                 found=true
-                local head,tail=row:match("^([^;]+)(.*)$")
-                local life,_,_,_,_,_,_,title=head:match("^(%d+),(%d+),(-?%d+),(-?%d+),(%d+),([01]),([01]),([0-9a-f]*)$")
+                local h,conditions=questrow(row)
                 local name=P.rows["M"..guid]:match("^([0-9a-f]*),")
-                say(hexdecode(name)..": "..hexdecode(title).." ("..lives[tonumber(life)+1]..")")
-                for condition in tail:gmatch(";([^;]+)") do
-                    local kind,slot,target,required,actual,satisfied=condition:match("^(%d+),(%d+),(%d+),(-?%d+),([^,]+),([01?])$")
-                    say("  "..kinds[tonumber(kind)+1].." "..target.." slot "..slot..": "..actual.."/"..required.." satisfied="..satisfied)
+                say(hexdecode(name)..": "..textvalue(h[10]).." ("..lives[tonumber(h[3])+1]..
+                    ") instance="..h[1].." revision="..h[2])
+                for _,c in ipairs(conditions) do
+                    say("  "..kinds[tonumber(c[1])+1].." "..c[3].." slot "..c[2]..": "..c[5].."/"..c[4]..
+                        " satisfied="..c[6].." class="..c[7])
                 end
             end
         end
         if not found then say("Quest "..id.." not in current ready catalogue") end
+    elseif cmd:match("^meta %d+$") then
+        local id=cmd:match("%d+$")
+        if not P.valid then say("No authoritative baseline"); return end
+        SendAddonMessage("AWQ","2\tMETA\t"..P.nonce.."\t"..id,"WHISPER",UnitName("player"))
+    elseif cmd:match("^show %d+$") then
+        local id=cmd:match("%d+$")
+        local row=P.valid and P.rows["T"..id]
+        if not row then say("Request /awq meta "..id.." first"); return end
+        local h,labels=metarow(row)
+        local names={"Title","Objectives","Details","Area description","Completion text","Reward text"}
+        say("Quest "..id.." locale="..h[1].." type="..h[2])
+        for i,name in ipairs(names) do if h[i+5]~="" then say(name..": "..textvalue(h[i+5])) end end
+        for _,c in ipairs(labels) do say("Label "..c[1]..":"..c[2].." target "..c[3]..": "..textvalue(c[4])) end
     elseif cmd=="resync" then
         if P.epoch and P.nonce then
             invalidate(); P.tries=1; P.last=GetTime()
-            SendAddonMessage("AWQ","1\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
+            SendAddonMessage("AWQ","2\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
         else hello(true) end
-    else say("Use /awq quest 62, /awq dump or /awq resync") end
+    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump or /awq resync") end
 end

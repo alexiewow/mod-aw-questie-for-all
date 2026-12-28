@@ -24,3 +24,5 @@ build_run
 "$tmp/native-state"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-adapter.cpp.in" -o "$tmp/awqp-adapter"
 "$tmp/awqp-adapter"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-v2-adapter.cpp.in" -o "$tmp/awqp-v2-adapter"
+"$tmp/awqp-v2-adapter"

@@ -1,0 +1,103 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    // Same accepted v1 adapter remains a separate regression.
+    config.awqp=true; config.automatic=false;
+    WorldSession sa,sb,sc,sd;
+    Player a(1,&sa),b(2,&sb),c(3,&sc),d(4,&sd);
+    a.characterClass=2; b.characterClass=8; sb.headless=true; sa.locale=2;
+    Group group;
+    group.members={{1,"A"},{2,"B"},{3,"C"}};
+    a.group=b.group=c.group=&group;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd}};
+    Quest q;
+    q.flags=QUEST_SPECIAL_FLAGS_KILL|QUEST_SPECIAL_FLAGS_DELIVER;
+    q.RequiredNpcOrGo={118,0,0,0}; q.RequiredNpcOrGoCount={8,0,0,0};
+    q.RequiredItemId={772,0,0,0,0,0}; q.RequiredItemCount={8,0,0,0,0,0};
+    q.title="Mine"; q.objectives="Kill wolves and collect candles"; q.details="Details"; q.ObjectiveText[0]="";
+    objectMgr.quests[62]=q;
+    auto& locale=objectMgr.locales[62];
+    locale.Title={"","","Mine locale"}; locale.Objectives={"","","Objectif"};
+    locale.Details={"","","Détails | ="};
+    objectMgr.creatures[118]={"Prowler"};
+    objectMgr.creatureLocales[118].Name={"","","Rôdeur"};
+    objectMgr.items[772]={"Large Candle"};
+    objectMgr.itemLocales[772].Name={"","","Bougie"};
+    a.quests[0]=62; a.status[62]=QUEST_STATUS_INCOMPLETE;
+    b.quests[4]=62; b.status[62]=QUEST_STATUS_INCOMPLETE;
+    c.quests[0]=62; c.status[62]=QUEST_STATUS_INCOMPLETE;
+    d.quests[0]=99; d.status[99]=QUEST_STATUS_COMPLETE;
+    objectMgr.quests[99]=q;
+    auto view=BuildAWView(&a,2,62);
+    assert(view.metaEligible && view.records.at("M1")=="31,1,H,2,0" && view.records.at("M2")=="32,1,B,8,0");
+    auto meta=view.records.at("T62");
+    assert(meta.find(AP::Hex("Mine locale"))!=std::string::npos && meta.find(AP::Hex("Détails | ="))!=std::string::npos);
+    assert(meta.find(AP::Hex("Rôdeur"))!=std::string::npos && meta.find(AP::Hex("Bougie"))!=std::string::npos);
+    assert(meta.find(AP::Hex("Objectif"))!=std::string::npos);
+    assert(!BuildAWView(&a,2,99).metaEligible);
+    assert(BuildAWView(&c,2,62).records.at("T62").find(AP::Hex("Prowler"))!=std::string::npos);
+    assert(view.records.at("Q1:62").find(";0,0,118,8,0,0,R;3,0,772,8,0,0,R")!=std::string::npos);
+    assert(!AP::Parse("AWQ\t1\tMETA\ta\t62"));
+    assert(AP::Parse("AWQ\t2\tMETA\ta\t62")->quest==62);
+    for (auto s:{"AWQ\t2\tMETA\ta\t0","AWQ\t2\tMETA\ta\t4294967296","AWQ\t2\tMETA\ta\t62\tno","AWQ\t2\tMETA\t\t62"})
+        assert(!AP::Parse(s));
+
+    AWQuestieForAllWorld worldScript;
+    AWQuestieRequestChat hook;
+    auto poll=[&]{worldScript.OnUpdate(1000);};
+    auto request=[&](std::string const& text) { AP::Inbox<ObjectGuid>::Push(1,*AP::Parse(text)); };
+    auto receive=[&]{
+        std::string payload,control;
+        for(auto const& p:sa.packets)
+        {
+            assert(p.from==1 && p.to==1 && p.wire.size()<=240);
+            if(p.wire.starts_with("AWQ\t2\tCHUNK\t"))
+            {
+                auto remaining=std::string_view(p.wire).substr(12);
+                for(int i=0;i<3;++i) remaining.remove_prefix(remaining.find('\t')+1);
+                payload+=remaining;
+            }
+            else control+=p.wire+"\n";
+        }
+        sa.packets.clear();
+        return std::make_pair(payload,control);
+    };
+    auto has=[](std::string const& s,std::string_view part){return s.find(part)!=std::string::npos;};
+    request("AWQ\t2\tHELLO\ta"); poll();
+    auto [first,welcome]=receive();
+    assert(has(welcome,"WELCOME\ta\t1") && has(first,"Q1:62=1,1,1,0,") &&
+        has(first,"Q2:62=2,1,1,4,") && !has(first,"T62="));
+    assert(sb.packets.empty() && sc.packets.empty() && sd.packets.empty());
+    b.status[62].CreatureOrGOCount[0]=1;
+    poll(); auto [progress,pc]=receive();
+    assert(has(progress,"Q2:62=2,2,1,4,") && !has(progress,"Q1:62="));
+    request("AWQ\t2\tMETA\ta\t62"); poll(); auto [metadata,mc]=receive();
+    assert(has(metadata,"T62=") && has(metadata,AP::Hex("Détails | =")));
+    // Native hand-in and another acceptance between polls changes token,
+    // not merely revision, even though the same slot and ID persist.
+    hook.OnPlayerCompleteQuest(&a,&q); hook.OnPlayerQuestAccept(&a,&q);
+    poll(); auto [replacement,rc]=receive();
+    assert(has(replacement,"R1:62=1,1,1|") && has(replacement,"Q1:62=4,1,1,0,"));
+    hook.OnPlayerQuestAbandon(&b,62); b.quests[4]=0;
+    poll(); auto [removal,remc]=receive();
+    assert(has(removal,"Q2:62=|") && has(removal,"R2:62=2,2,2|") && has(removal,"R1:62=|"));
+    c.quests[0]=0; poll(); auto [unknown,uc]=receive();
+    assert(has(unknown,"R3:62=3,1,0|") && has(unknown,"Q3:62=|"));
+    request("AWQ\t2\tMETA\ta\t99"); poll(); auto [denied,dc]=receive();
+    assert(has(dc,"META_DENIED\t1\t99") && !has(denied,"T99=") && has(denied,"T62=|"));
+    // A scope reset withdraws catalogue atomically. No old tokens survive epoch.
+    c.group=nullptr; group.members.pop_back();
+    poll(); auto [after,ac]=receive();
+    assert(has(ac,"WELCOME\ta\t2") && !has(after,"M3=") && !has(after,"Q3:62"));
+    // Queue overflow is an identity reset, never invent a precise reason.
+    for (int i=0;i<1025;++i) hook.OnPlayerQuestAccept(&a,&q);
+    poll(); auto [overflow,oc]=receive();
+    assert(has(oc,"WELCOME\ta\t3") && !has(overflow,"R1:62="));
+    auto v=BuildAWView(&a,2,62);
+    assert(v.records.at("T62").size()<16384);
+    std::cout<<"QFA.5b v2 adapter: localised metadata and labels, class/capability mask, scope, stable token/revision, reward/reaccept, abandon, unknown removal, event overflow and metadata denial passed\n";
+}

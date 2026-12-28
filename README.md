@@ -636,9 +636,9 @@ Native compilation and client observations remain required on Bloodworks.
 
 This increment enables the opt-in server-owned catalogue, independent of
 standard Questie and the GM probe. It is not the production QuestieLog addon.
-QFA.5b will add exact Questie completion parity, richer/localised metadata,
-and the remaining logical fields (instance/revision and explicit lifecycle
-reason). Until then a removed holder is only known to be absent, not
+QFA.5b adds richer/localised metadata and remaining logical fields
+(instance/revision and explicit lifecycle reason). Completion percentage
+calculation belongs to the client, not the server. Until then a removed holder is only known to be absent, not
 necessarily rewarded or abandoned. No quest operations are implemented.
 
 ### Development setup
@@ -718,3 +718,85 @@ and the self-whisper receiver under live traffic.
   events based on a headless bot's own position/movement, independent of
   its controller, for controlled and random bots. Investigate pinned hooks
   and APIs first; no AzerothCore or mod-playerbots patches.
+
+
+## QFA.5b — enriched read-only AWQP v2
+
+The existing AWQ v1 catalogue and GM PING/PONG remain available. The new
+diagnostic addon negotiates v2 using the same self-whisper prefix and framing
+but version 2 in the envelope. No additional config keys. Neither protocol
+accepts a quest-management request yet.
+
+- v2 M rows append class ID (or ?) and a capability mask (0: no remote
+  operations implemented). Bot role is not ownership or authority.
+- v2 Q rows prefix decimal instance token and revision. Both are scoped to
+  the recipient's stream epoch. Revision changes when the observed holding
+  changes; a native acceptance or observed removal/reappearance replaces
+  the token. The native accept/reward/abandon hooks are observations, not
+  required for detecting a missing slot. Some Playerbots and GM paths bypass
+  them; no claim of detecting an unobserved direct remove-and-readd between
+  polls. Before QFA.7, mutation authorization must revalidate the actual
+  instance and live target, not rely on this diagnostic field alone.
+- v2 Q conditions append R (native regular objective candidate), S (special
+  condition, e.g. money/timer), or ? (unverified leaderboard membership).
+  Native counted kill/object/item conditions with valid flags are candidates;
+  explore/event, PvP, reputation and malformed conditions are deliberately
+  unknown in this classification. Questie client corrections and client
+  leaderboard visibility may differ. No percentage is computed on server.
+- R records have the same subject/quest key as Q except for the leading R,
+  and contain old token, old revision and reason (0 unknown, 1 rewarded,
+  2 abandoned). A reward hook means actual hand-in, not merely readiness.
+  Record lasts one transaction, then is removed. If a stream resets because
+  of membership/readiness or a missed event queue, the whole old epoch is
+  invalidated rather than guessing removal reasons. No historical ledger.
+- Metadata request: AWQ TAB 2 TAB META TAB nonce TAB questId. Only ready
+  holdings in the requesting viewer's current catalogue authorize a lookup.
+  One selected metadata record per stream, removed when another is selected,
+  the holding disappears, or the stream is reset. Unauthorised/missing data
+  returns META_DENIED with epoch and quest ID; no arbitrary DB lookup output.
+- T<questId> record: recipient DB locale, native quest type, method, repeatable,
+  seasonal, hex title, objectives, details, area description, completion text,
+  offer-reward text; semicolon-separated labels (condition kind, native slot,
+  target, hex text). Locale falls back to base text if the translation is
+  missing. Creature/gameobject objective text takes precedence over entity
+  name; item labels use item templates. Event uses area description then
+  objectives. Other conditions may have no exact label. Empty is an empty
+  field; ? means an over-limit string was omitted without breaking UTF-8.
+  Title limit 256 bytes, objectives 1024, details 2048, other quest texts 512,
+  labels 160. The record uses bounded existing chunks: no partial metadata.
+  Actual reward items/XP and computed Questie-specific labels/percentages
+  are not part of this increment. Localised text is scoped to the recipient,
+  not to the language of the quest holder. Metadata is not resent on a
+  normal counter delta when unchanged.
+
+Lifecycle observations are held in a bounded 1024-event queue between world
+polls, and never retain an entity pointer. The current origin/transport,
+recipient scope and sequence checks still apply. The old v1 client may
+continue to use v1 but will not see the extra fields.
+
+### QFA.5b acceptance
+
+1. Apply after QFA.5a; run all three existing regression scripts. Build/install
+   on Bloodworks with AWQP enabled, no additional configuration.
+2. Replace Interface/AddOns/AWQuestieProbe with the v2 directory (or zip).
+   Reload both clients. Expect full baseline, then /awq quest 52 to show
+   instance/revision and objective classifications.
+3. /awq meta 52; wait for "Metadata ready", then /awq show 52. Check title,
+   description and Prowler/Young Forest Bear labels. Repeat for 60 and 62,
+   including a party-only quest. The old selected metadata is removed.
+4. /awq meta 99999999 returns Metadata unavailable; no unrelated quest data.
+5. Kill a required creature: same instance, increased revision, real counters.
+   Hand in one character's quest: rewarded reason when the native hook fires;
+   inspect the others, whose holdings remain. Abandon and reacquire an ordinary
+   quest: abandoned reason, then different instance within the same epoch.
+   A direct bot/GM removal that bypasses hooks may report unknown.
+6. Logout/rejoin Alt: new full epoch, no stale data or old instance identity.
+   /reload, /awq resync and a client without Questie continue to work.
+7. Optional: use a client with another supported locale. Verify translation
+   where DB locale entries exist, otherwise base fallback. Automated tests
+   simulate this; one enUS client cannot verify real translated data.
+
+Management permissions and actual quest operations are deferred to QFA.6/7.
+Completion parity is a QuestieLog client requirement at QFA.8; the remaining
+unverified remote leaderboard classifications must be addressed there rather
+than silently presenting a misleading percentage.

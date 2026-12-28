@@ -1,5 +1,5 @@
 local root=assert(arg[1])
-local clock, sent=1,{}
+local clock,sent=1,{}
 function GetTime() return clock end
 function UnitName() return "Pally" end
 function SendAddonMessage(...) sent[#sent+1]={...} end
@@ -11,41 +11,69 @@ SlashCmdList={}
 dofile(root.."/tests/addon/AWQuestieProbe/AWQuestieProbe.lua")
 local p=AWQuestieCatalogueProbe
 frame:OnEvent("PLAYER_ENTERING_WORLD")
-assert(#sent==1 and sent[1][1]=="AWQ")
+assert(#sent==1 and sent[1][1]=="AWQ" and sent[1][2]:match("^2\tHELLO\t"))
 local function r(s,sender,channel) p.Receive("AWQ",s,channel or "WHISPER",sender or "Pally") end
-local function welcome(e) r("1\tWELCOME\t"..p.nonce.."\t"..e) end
+local function welcome(e) r("2\tWELCOME\t"..p.nonce.."\t"..e) end
 local function txn(e,s,mode,data)
     local n=math.ceil(#data/160)
-    r("1\tBEGIN\t"..e.."\t"..s.."\t"..mode.."\t"..n)
-    for i=1,n do r("1\tCHUNK\t"..e.."\t"..s.."\t"..i.."\t"..data:sub((i-1)*160+1,i*160)) end
-    r("1\tEND\t"..e.."\t"..s.."\t"..n)
+    r("2\tBEGIN\t"..e.."\t"..s.."\t"..mode.."\t"..n)
+    for i=1,n do r("2\tCHUNK\t"..e.."\t"..s.."\t"..i.."\t"..data:sub((i-1)*160+1,i*160)) end
+    r("2\tEND\t"..e.."\t"..s.."\t"..n)
 end
-r("1\tWELCOME\t"..p.nonce.."\t1","Shooter")
+local roster="M18446744073709551615=50616c6c79,1,H,2,0|M2=416c74,1,B,8,0|"
+local q1="1,1,1,5,12,7,12,1,1,4d696e65;5,0,0,1,0,0,?"
+local q2="1,2,2,5,12,7,12,1,1,4d696e65;5,0,0,1,1,1,?"
+local q3="2,1,1,5,12,7,12,1,1,4d696e65;5,0,0,1,0,0,?"
+local first=roster.."Q2:62="..q1.."|"
+r("2\tWELCOME\t"..p.nonce.."\t1","Shooter")
+r("1\tWELCOME\t"..p.nonce.."\t1")
 assert(not p.epoch)
 welcome("2")
-local first="M18446744073709551615=50616c6c79,1,H|M2=416c74,1,B|Q2:62=1,5,12,7,12,1,1,4d696e65;5,0,0,1,0,0|"
 txn("2","1","F",first)
 assert(p.valid and p.seq==1 and p.rows["M18446744073709551615"])
 SlashCmdList.AWQUESTIEPROBE("quest 62")
-r("1\tBEGIN\t2\t2\tD\t1")
-r("1\tCHUNK\t2\t2\t1\tQ2:62=2,5,12,7,12,1,1,4d696e65;5,0,0,1,1,1|")
-assert(p.seq==1 and p.rows["Q2:62"]:match("^1,"))
-r("1\tEND\t2\t2\t1")
-assert(p.seq==2 and p.rows["Q2:62"]:match("^2,"))
-txn("2","3","D","Q2:62=|")
-assert(p.valid and not p.rows["Q2:62"])
-txn("2","3","D","M2=|")
+r("2\tBEGIN\t2\t2\tD\t1")
+r("2\tCHUNK\t2\t2\t1\tQ2:62="..q2.."|")
+assert(p.seq==1 and p.rows["Q2:62"]==q1)
+r("2\tEND\t2\t2\t1")
+assert(p.seq==2 and p.rows["Q2:62"]==q2)
+SlashCmdList.AWQUESTIEPROBE("meta 62")
+assert(sent[#sent][2]=="2\tMETA\t"..p.nonce.."\t62")
+-- 11 fields: empty area/completion/reward fields
+local meta="2,0,2,0,0,4d696e65,4f626a6563746966,44c3a97461696c73,,,;5,0,0,53636f7574"
+txn("2","3","D","T62="..meta.."|")
+assert(p.valid and p.rows.T62==meta)
+SlashCmdList.AWQUESTIEPROBE("show 62")
+txn("2","4","D","R2:62=1,2,1|Q2:62="..q3.."|")
+assert(p.valid and p.rows["Q2:62"]==q3)
+txn("2","5","D","Q2:62=|R2:62=2,1,2|T62=|")
+assert(p.valid and not p.rows["Q2:62"] and not p.rows.T62)
+txn("2","6","D","R2:62=|")
+assert(p.valid and not p.rows["R2:62"])
+txn("2","6","D","M2=|")
 assert(p.valid and p.rows.M2)
-r("1\tBEGIN\t2\t5\tD\t1")
+r("2\tBEGIN\t2\t8\tD\t1")
 assert(not p.valid and p.retry)
 welcome("3")
 txn("3","1","F",first)
 assert(p.valid)
-r("1\tBEGIN\t3\t2\tD\t1")
-r("1\tEND\t3\t2\t1")
+txn("3","2","D","Q2:62=|") -- removal without reason
 assert(not p.valid)
 welcome("4")
 txn("4","1","F",first)
-r("1\tDISABLED\t4")
+txn("4","2","D","Q2:62="..q1.."|") -- revision replay
+assert(not p.valid)
+welcome("5")
+txn("5","1","F",first)
+txn("5","2","D","T99="..meta.."|")
+assert(not p.valid)
+welcome("6")
+txn("6","1","F",first)
+r("2\tBEGIN\t6\t2\tD\t1")
+r("2\tEND\t6\t2\t1")
+assert(not p.valid)
+welcome("7")
+txn("7","1","F",first)
+r("2\tDISABLED\t7")
 assert(not p.valid and not p.epoch)
-print("QFA.5a Lua atomic baseline, delta removal, spoofing, sequence gap, replay, incomplete transaction and disable passed")
+print("QFA.5b Lua v2 atomic baseline/delta, metadata, token/revision, exact removal/reaccept, spoofing, gap, replay, invalid scope, incomplete transaction and disable passed")

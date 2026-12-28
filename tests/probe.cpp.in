@@ -68,6 +68,18 @@ int main()
     assert(!whisper("AWQ\t1\tHELLO\tvalid"));
     auto [one, emptyResets] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
     assert(one.size()==1 && one.at(human.guid).nonce=="valid" && emptyResets.empty());
+    assert(!whisper("AWQ\t2\tMETA\tvalid\t62", &human, &other));
+    assert(!whisper("AWQ\t2\tCHUNK\tforged"));
+    auto [noMeta, empty] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(noMeta.empty() && empty.empty());
+    assert(!whisper("AWQ\t2\tHELLO\tvalid"));
+    assert(!whisper("AWQ\t2\tMETA\tvalid\t62")); // cannot displace HELLO
+    auto [newHello, noReset] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(newHello.size()==1 && newHello.at(human.guid).version==2 &&
+        newHello.at(human.guid).type==AWQuestie::Protocol::RequestType::Hello && noReset.empty());
+    assert(!whisper("AWQ\t2\tMETA\tvalid\t62"));
+    auto [meta, noReset2] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(meta.size()==1 && meta.at(human.guid).quest==62 && noReset2.empty());
     config.awqp=false; config.probe=true; a.security=SEC_GAMEMASTER;
 
     auto details = [](ObjectGuid recipient, ObjectGuid sharer, uint32 quest)

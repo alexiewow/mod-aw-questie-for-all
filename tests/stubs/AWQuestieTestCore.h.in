@@ -22,6 +22,15 @@ enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMP
 enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, CHAT_MSG_PARTY_LEADER, CHAT_MSG_RAID };
 enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
 
+struct QuestLocale
+{
+    std::vector<std::string> Title, Details, Objectives, OfferRewardText, AreaDescription, CompletedText;
+    std::vector<std::vector<std::string>> ObjectiveText=std::vector<std::vector<std::string>>(4);
+};
+struct CreatureTemplate { std::string Name; };
+struct GameObjectTemplate { std::string name; };
+struct ItemTemplate { std::string Name1; };
+struct EntityLocale { std::vector<std::string> Name; };
 struct Quest
 {
     std::array<int,4> RequiredNpcOrGo{6,0,0,0};
@@ -48,11 +57,37 @@ struct Quest
     bool IsSeasonal() const { return seasonal; }
     int money = 0;
     int GetRewOrReqMoney() const { return money; }
-    std::string GetTitle() const { return "Test quest"; }
+    uint32 id=62;
+    uint32 GetQuestId() const { return id; }
+    uint32 GetType() const { return 0; }
+    std::array<std::string,4> ObjectiveText{};
+    std::string title="Test quest", objectives="Scout through the mine", details="Details", area, completed, reward;
+    std::string const& GetTitle() const { return title; }
+    std::string const& GetObjectives() const { return objectives; }
+    std::string const& GetDetails() const { return details; }
+    std::string const& GetAreaDescription() const { return area; }
+    std::string const& GetCompletedText() const { return completed; }
+    std::string const& GetOfferRewardText() const { return reward; }
 };
 struct ObjectMgr
 {
     std::map<uint32,Quest> quests;
+    std::map<uint32,QuestLocale> locales;
+    std::map<uint32,CreatureTemplate> creatures;
+    std::map<uint32,GameObjectTemplate> objects;
+    std::map<uint32,ItemTemplate> items;
+    std::map<uint32,EntityLocale> creatureLocales, objectLocales, itemLocales;
+    template<class T> static T const* lookup(std::map<uint32,T> const& map, uint32 id)
+    { auto it=map.find(id); return it==map.end()?nullptr:&it->second; }
+    QuestLocale const* GetQuestLocale(uint32 id) const { return lookup(locales,id); }
+    CreatureTemplate const* GetCreatureTemplate(uint32 id) const { return lookup(creatures,id); }
+    GameObjectTemplate const* GetGameObjectTemplate(uint32 id) const { return lookup(objects,id); }
+    ItemTemplate const* GetItemTemplate(uint32 id) const { return lookup(items,id); }
+    EntityLocale const* GetCreatureLocale(uint32 id) const { return lookup(creatureLocales,id); }
+    EntityLocale const* GetGameObjectLocale(uint32 id) const { return lookup(objectLocales,id); }
+    EntityLocale const* GetItemLocale(uint32 id) const { return lookup(itemLocales,id); }
+    static void GetLocaleString(std::vector<std::string> const& v,int loc,std::string& s)
+    { if (loc>=0 && std::size_t(loc)<v.size() && !v[loc].empty()) s=v[loc]; }
     Quest const* GetQuestTemplate(uint32 id) const
     {
         auto it = quests.find(id);
@@ -73,6 +108,8 @@ struct WorldSession
 {
     Player* player{};
     bool headless{}, loading{}, logout{};
+    int locale=0;
+    int GetSessionDbLocaleIndex() const { return locale; }
     unsigned security = SEC_GAMEMASTER;
     std::vector<WorldPacket> packets;
     std::vector<std::string> traces;
@@ -90,6 +127,8 @@ struct Group
     bool raid{}, bg{}, bf{};
     ObjectGuid guid = 100;
     ObjectGuid GetGUID() const { return guid; }
+    uint8 characterClass=1;
+    uint8 getClass() const { return characterClass; }
     bool isRaidGroup() const { return raid; }
     bool isBGGroup() const { return bg; }
     bool isBFGroup() const { return bf; }
@@ -147,6 +186,8 @@ struct Player
     bool HasEnoughMoney(uint32 amount) const {return money>=amount;}
     Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
     ObjectGuid GetGUID() const { return guid; }
+    uint8 characterClass=1;
+    uint8 getClass() const { return characterClass; }
     WorldSession* GetSession() const { return session; }
     bool IsInWorld() const { return inWorld; }
     Group* GetGroup() const { return group; }
@@ -239,11 +280,15 @@ struct ChatHandler
 };
 
 // Production request hook uses only the pinned group-chat and login surface.
-enum { PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN };
+enum { PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN,
+    PLAYERHOOK_ON_PLAYER_QUEST_ACCEPT, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST, PLAYERHOOK_ON_QUEST_ABANDON };
 struct PlayerScript
 {
     PlayerScript(char const*, std::vector<int>) {}
     virtual ~PlayerScript() = default;
     virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Group*) { return true; }
     virtual void OnPlayerLogin(Player*) {}
+    virtual void OnPlayerQuestAccept(Player*,Quest const*) {}
+    virtual void OnPlayerCompleteQuest(Player*,Quest const*) {}
+    virtual void OnPlayerQuestAbandon(Player*,uint32) {}
 };

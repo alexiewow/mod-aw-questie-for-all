@@ -338,15 +338,108 @@ namespace
     template<class T> std::string AWKnown(std::optional<T> const& value)
     { return value ? std::to_string(*value) : "?"; }
 
+    // Locale belongs to the recipient, never the quest holder.
+    std::string Localized(std::string value, std::vector<std::string> const* locales, int locale)
+    {
+        if (locales) ObjectMgr::GetLocaleString(*locales, locale, value);
+        return value;
+    }
+
+    std::string BoundedHex(std::string const& value, std::size_t max)
+    {
+        // Omit rather than cut a UTF-8 sequence or fabricate a label.
+        return value.size() <= max ? AP::Hex(value) : "?";
+    }
+
+    char const* ObjectiveClass(AWQuestie::QuestState const& q, NativeCondition const& c)
+    {
+        // Native regular candidates, not a claim that every client-side
+        // Questie correction exposes exactly this leaderboard. Unknown is
+        // deliberate for event/PvP/reputation and malformed objectives.
+        switch (c.kind)
+        {
+            case ConditionKind::CreatureCredit:
+            case ConditionKind::ObjectCredit:
+                return c.target && c.required > 0 && (q.kill || q.cast || q.speakTo) ? "R" : "?";
+            case ConditionKind::Item:
+                return c.target && c.required > 0 && q.deliver ? "R" : "?";
+            case ConditionKind::RequiredMoney:
+            case ConditionKind::Timer: return "S";
+            default: return "?";
+        }
+    }
+
+    std::string ConditionLabel(Quest const& q, QuestLocale const* loc, NativeCondition const& c, int locale)
+    {
+        std::string label;
+        switch (c.kind)
+        {
+            case ConditionKind::CreatureCredit:
+            case ConditionKind::ObjectCredit:
+            {
+                if (c.slot < QUEST_OBJECTIVES_COUNT)
+                {
+                    label = Localized(q.ObjectiveText[c.slot], loc && c.slot < loc->ObjectiveText.size() ?
+                        &loc->ObjectiveText[c.slot] : nullptr, locale);
+                    if (!label.empty()) return label;
+                }
+                if (c.kind == ConditionKind::CreatureCredit)
+                {
+                    if (auto const* entity = sObjectMgr->GetCreatureTemplate(c.target)) label = entity->Name;
+                    if (auto const* l = sObjectMgr->GetCreatureLocale(c.target)) label = Localized(label, &l->Name, locale);
+                }
+                else
+                {
+                    if (auto const* entity = sObjectMgr->GetGameObjectTemplate(c.target)) label = entity->name;
+                    if (auto const* l = sObjectMgr->GetGameObjectLocale(c.target)) label = Localized(label, &l->Name, locale);
+                }
+                break;
+            }
+            case ConditionKind::Item:
+                if (auto const* entity = sObjectMgr->GetItemTemplate(c.target)) label = entity->Name1;
+                if (auto const* l = sObjectMgr->GetItemLocale(c.target)) label = Localized(label, &l->Name, locale);
+                break;
+            case ConditionKind::ExplorationEvent:
+                label = Localized(q.GetAreaDescription(), loc ? &loc->AreaDescription : nullptr, locale);
+                if (label.empty()) label = Localized(q.GetObjectives(), loc ? &loc->Objectives : nullptr, locale);
+                break;
+            default: break; // client-localised generic kind if no exact label
+        }
+        return label;
+    }
+
+    std::string QuestMetadata(AWQuestie::QuestState const& state, int locale)
+    {
+        auto const* q = sObjectMgr->GetQuestTemplate(state.id);
+        if (!q) return {};
+        auto const* loc = sObjectMgr->GetQuestLocale(state.id);
+        auto field = [&](std::string const& base, std::vector<std::string> QuestLocale::* member, std::size_t max)
+        { return BoundedHex(Localized(base, loc ? &(loc->*member) : nullptr, locale), max); };
+        std::string row = std::to_string(locale)+","+std::to_string(q->GetType())+","+
+            std::to_string(q->GetQuestMethod())+","+(state.repeatable ? "1" : "0")+","+(state.seasonal ? "1" : "0")+","+
+            field(q->GetTitle(), &QuestLocale::Title, 256)+","+
+            field(q->GetObjectives(), &QuestLocale::Objectives, 1024)+","+
+            field(q->GetDetails(), &QuestLocale::Details, 2048)+","+
+            field(q->GetAreaDescription(), &QuestLocale::AreaDescription, 512)+","+
+            field(q->GetCompletedText(), &QuestLocale::CompletedText, 512)+","+
+            field(q->GetOfferRewardText(), &QuestLocale::OfferRewardText, 512);
+        for (auto const& c : state.conditions)
+            row += ";"+std::to_string(static_cast<unsigned>(c.kind))+","+std::to_string(c.slot)+","+
+                std::to_string(c.target)+","+BoundedHex(ConditionLabel(*q, loc, c, locale), 160);
+        return row;
+    }
+
     struct AWView
     {
         AP::Records records;
         AP::Records scope; // identity and availability only
+        bool metaEligible = false;
     };
 
-    AWView BuildAWView(Player* receiver)
+    AWView BuildAWView(Player* receiver, unsigned version = 1, uint32 metadata = 0)
     {
         AWView view;
+        int locale = receiver->GetSession()->GetSessionDbLocaleIndex();
         for (auto const& member : CollectCatalogue(receiver))
         {
             auto guid = AP::GuidText(member.guid);
@@ -354,6 +447,8 @@ namespace
             auto* source = member.guid == receiver->GetGUID() ? receiver : ObjectAccessor::FindPlayer(member.guid);
             std::string value = AP::Hex(member.name) + "," + (member.state ? "1" : "0") + "," +
                 (member.state && Ready(source) ? (source->GetSession()->IsHeadless() ? "B" : "H") : "?");
+            if (version == 2)
+                value += "," + (member.state && Ready(source) ? std::to_string(source->getClass()) : "?") + ",0";
             view.records[key] = value;
             view.scope[key] = value;
             if (!member.state) continue;
@@ -361,18 +456,31 @@ namespace
             {
                 std::string title;
                 if (auto const* tmpl = sObjectMgr->GetQuestTemplate(q.id))
+                {
                     title = tmpl->GetTitle();
-                // Base title only in this increment. Localised metadata and
-                // exact Questie completion projection are a separate gate.
+                    if (version == 2)
+                        if (auto const* loc = sObjectMgr->GetQuestLocale(q.id))
+                            title = Localized(title, &loc->Title, locale);
+                }
+                if (version == 2 && metadata == q.id && !view.metaEligible)
+                {
+                    view.metaEligible = true;
+                    auto meta = QuestMetadata(q, locale);
+                    if (!meta.empty()) view.records["T"+std::to_string(q.id)] = std::move(meta);
+                }
+                // Keep the v1 row layout unchanged.
                 if (title.size() > 256) title.clear();
                 std::string row = std::to_string(static_cast<unsigned>(q.activeLifecycle)) + "," +
                     std::to_string(q.logSlot) + "," + std::to_string(q.zoneOrSort) + "," +
                     std::to_string(q.questLevel) + "," + std::to_string(q.questFlags) + "," +
                     (q.templateKnown ? "1" : "0") + "," + (q.statusRowKnown ? "1" : "0") + "," + AP::Hex(title);
                 for (auto const& c : q.conditions)
+                {
                     row += ";" + std::to_string(static_cast<unsigned>(c.kind)) + "," +
                         std::to_string(c.slot) + "," + std::to_string(c.target) + "," +
                         std::to_string(c.required) + "," + AWKnown(c.actual) + "," + AWKnown(c.satisfied);
+                    if (version == 2) row += std::string(",")+ObjectiveClass(q,c);
+                }
                 view.records["Q" + guid + ":" + std::to_string(q.id)] = std::move(row);
             }
         }
@@ -387,6 +495,10 @@ namespace
             std::uint64_t epoch = 0;
             uint32 seq = 0, cooldown = 0, idle = 0;
             bool full = true;
+            unsigned version = 1;
+            uint32 metadata = 0;
+            bool resetRequired = false;
+            AP::Instances instances;
             AP::Records published, target, scope;
             std::vector<std::string> frames;
             std::size_t cursor = 0;
@@ -406,12 +518,23 @@ namespace
             s.frames.clear();
             s.cursor = 0;
             s.idle = 0;
-            SendAW(player, "AWQ\t1\tWELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch));
+            s.instances = {};
+            s.metadata = 0;
+            s.resetRequired = false;
+            SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch));
         }
     public:
         void Poll()
         {
             auto [requests, logins] = AP::Inbox<ObjectGuid>::Take();
+            auto [events, lostEvents] = AP::EventInbox<ObjectGuid>::Take();
+            for (auto& [guid, stream] : streams)
+            {
+                if (stream.version != 2) continue;
+                if (lostEvents) stream.resetRequired = true;
+                for (auto const& event : events)
+                    stream.instances.Note("Q"+AP::GuidText(event.guid)+":"+std::to_string(event.quest), event.kind);
+            }
             for (auto guid : logins) streams.erase(guid);
             if (requests.empty() && streams.empty()) return;
             bool channel = sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL);
@@ -424,7 +547,7 @@ namespace
                 if (!active || !online.contains(it->first))
                 {
                     if (channel && online.contains(it->first))
-                        SendAW(online.at(it->first), "AWQ\t1\tDISABLED\t" + std::to_string(it->second.epoch));
+                        SendAW(online.at(it->first), AP::WirePrefix(it->second.version)+"DISABLED\t" + std::to_string(it->second.epoch));
                     it = streams.erase(it);
                 }
                 else ++it;
@@ -438,7 +561,8 @@ namespace
                     if (req.type != AP::RequestType::Hello || streams.size() >= AP::MaxClients) continue;
                     it = streams.try_emplace(guid).first;
                 }
-                if (req.type == AP::RequestType::Resync && req.nonce != it->second.nonce) continue;
+                if (req.type != AP::RequestType::Hello &&
+                    (req.nonce != it->second.nonce || req.version != it->second.version)) continue;
                 it->second.request = std::move(req);
             }
             // Round-robin global and per-recipient budgets. Only value data is
@@ -456,36 +580,59 @@ namespace
                 if (s.cooldown) --s.cooldown;
                 if (s.request && !s.cooldown)
                 {
-                    s.nonce = s.request->nonce;
+                    auto req = std::move(*s.request);
                     s.request.reset();
-                    Reset(receiver, s);
                     s.cooldown = 2;
-                    --budget;
+                    if (req.type == AP::RequestType::Meta)
+                    {
+                        // Defer while a previous transaction is in flight;
+                        // authorization is checked against live catalogue below.
+                        s.metadata = req.quest;
+                    }
+                    else
+                    {
+                        s.nonce = req.nonce;
+                        s.version = req.version;
+                        Reset(receiver, s);
+                        --budget;
+                    }
                 }
                 if (!s.epoch || !budget) continue;
-                auto view = BuildAWView(receiver);
-                if (!s.scope.empty() && view.scope != s.scope)
+                auto view = BuildAWView(receiver, s.version, s.metadata);
+                if (s.resetRequired || (!s.scope.empty() && view.scope != s.scope))
                 {
                     // Never continue queued packets for a changed roster or
                     // readiness scope. New epoch invalidates the old view.
                     Reset(receiver, s);
+                    view = BuildAWView(receiver, s.version);
                     --budget;
                 }
                 s.scope = view.scope;
                 if (!budget) continue;
                 if (s.frames.empty())
                 {
+                    if (s.version == 2)
+                    {
+                        if (s.metadata && (!view.metaEligible || !view.records.contains("T"+std::to_string(s.metadata))))
+                        {
+                            SendAW(receiver, AP::WirePrefix(s.version)+"META_DENIED\t"+std::to_string(s.epoch)+"\t"+std::to_string(s.metadata));
+                            s.metadata = 0;
+                            --budget;
+                            if (!budget) continue;
+                        }
+                        s.instances.Enrich(view.records);
+                    }
                     auto payload = AP::Serialize(view.records, s.published, s.full);
                     if (!payload)
                     {
-                        SendAW(receiver, "AWQ\t1\tERROR\t" + std::to_string(s.epoch) + "\tOVERSIZE");
+                        SendAW(receiver, AP::WirePrefix(s.version)+"ERROR\t" + std::to_string(s.epoch) + "\tOVERSIZE");
                         streams.erase(guid);
                         --budget;
                         continue;
                     }
                     if (s.full || !payload->empty())
                     {
-                        s.frames = AP::Frame(*payload, s.epoch, ++s.seq, s.full);
+                        s.frames = AP::Frame(*payload, s.epoch, ++s.seq, s.full, s.version);
                         s.cursor = 0;
                         s.target = std::move(view.records);
                     }
@@ -506,7 +653,7 @@ namespace
                 }
                 else if (++s.idle >= 10)
                 {
-                    SendAW(receiver, "AWQ\t1\tHEARTBEAT\t" + std::to_string(s.epoch) + "\t" + std::to_string(s.seq));
+                    SendAW(receiver, AP::WirePrefix(s.version)+"HEARTBEAT\t" + std::to_string(s.epoch) + "\t" + std::to_string(s.seq));
                     --budget;
                     s.idle = 0;
                 }
@@ -748,7 +895,9 @@ namespace
     {
     public:
         AWQuestieRequestChat() : PlayerScript("AWQuestieRequestChat", {
-            PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN }) {}
+            PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN,
+            PLAYERHOOK_ON_PLAYER_QUEST_ACCEPT, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST,
+            PLAYERHOOK_ON_QUEST_ABANDON }) {}
 
         bool OnPlayerCanUseChat(Player* player, uint32 type, uint32 lang,
             std::string& msg, Group* group) override
@@ -762,6 +911,19 @@ namespace
             // Never block, rewrite or trust native progress as server state.
             return true;
         }
+
+        void Observe(Player* player, uint32 quest, AP::QuestEvent kind)
+        {
+            if (player && quest && AWProtocolEnabled())
+                AP::EventInbox<ObjectGuid>::Push(player->GetGUID(), quest, kind);
+        }
+
+        void OnPlayerQuestAccept(Player* player, Quest const* quest) override
+        { if (quest) Observe(player, quest->GetQuestId(), AP::QuestEvent::Accepted); }
+        void OnPlayerCompleteQuest(Player* player, Quest const* quest) override
+        { if (quest) Observe(player, quest->GetQuestId(), AP::QuestEvent::Rewarded); }
+        void OnPlayerQuestAbandon(Player* player, uint32 quest) override
+        { Observe(player, quest, AP::QuestEvent::Abandoned); }
 
         void OnPlayerLogin(Player* player) override
         {
@@ -792,6 +954,8 @@ namespace
                 reload ? "reloaded" : "initialised");
             LOG_INFO("module", "AWQuestieForAll QFA.5a v1.0 {} - AWQP read-only catalogue {}",
                 reload ? "reloaded" : "initialised", AWProtocolEnabled() ? "enabled" : "disabled");
+            LOG_INFO("module", "AWQuestieForAll QFA.5b v1.0 {} - AWQP v2 metadata and observed lifecycle",
+                reload ? "reloaded" : "initialised");
         }
 
         void OnUpdate(uint32 diff) override

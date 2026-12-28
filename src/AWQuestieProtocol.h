@@ -1,6 +1,7 @@
 #pragma once
 // QFA.5a: bounded read-only transport; no mutation requests.
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -16,21 +17,35 @@ namespace AWQuestie::Protocol
     constexpr std::size_t MaxClients = 256, MaxPending = 256, ChunkSize = 160, MaxChunks = 512;
     constexpr std::size_t MaxBytes = ChunkSize * MaxChunks;
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
-    enum class RequestType { Hello, Resync };
-    struct Request { RequestType type; std::string nonce; };
+    inline std::string WirePrefix(unsigned version)
+    { return version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
+    enum class RequestType { Hello, Resync, Meta };
+    struct Request { RequestType type; std::string nonce; unsigned version = 1; std::uint32_t quest = 0; };
     inline std::optional<Request> Parse(std::string_view msg)
     {
-        if (!msg.starts_with(Prefix)) return {};
+        unsigned version = msg.starts_with("AWQ\t2\t") ? 2 : 1;
+        if (!msg.starts_with(WirePrefix(version))) return {};
         msg.remove_prefix(Prefix.size());
         RequestType type;
         if (msg.starts_with("HELLO\t")) { type = RequestType::Hello; msg.remove_prefix(6); }
         else if (msg.starts_with("RESYNC\t")) { type = RequestType::Resync; msg.remove_prefix(7); }
+        else if (version == 2 && msg.starts_with("META\t")) { type = RequestType::Meta; msg.remove_prefix(5); }
         else return {};
+        std::uint32_t quest = 0;
+        if (type == RequestType::Meta)
+        {
+            auto tab = msg.find('\t');
+            if (tab == std::string_view::npos) return {};
+            auto id = msg.substr(tab+1);
+            auto [end, error] = std::from_chars(id.data(), id.data()+id.size(), quest);
+            if (id.empty() || id.size() > 10 || error != std::errc{} || end != id.data()+id.size() || !quest) return {};
+            msg = msg.substr(0, tab);
+        }
         if (msg.empty() || msg.size() > 24) return {};
         for (char c : msg)
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_')) return {};
-        return Request{type, std::string(msg)};
+        return Request{type, std::string(msg), version, quest};
     }
     template<class Guid> struct Inbox
     {
@@ -46,7 +61,10 @@ namespace AWQuestie::Protocol
         static void Push(Guid guid, Request req)
         {
             std::lock_guard lock(mutex);
-            if (pending.size() < MaxPending || pending.contains(guid))
+            auto it = pending.find(guid);
+            if (it != pending.end() && it->second.type != RequestType::Meta && req.type == RequestType::Meta)
+                return;
+            if (pending.size() < MaxPending || it != pending.end())
                 pending.insert_or_assign(guid, std::move(req));
         }
         static auto Take()
@@ -100,16 +118,93 @@ namespace AWQuestie::Protocol
         return payload;
     }
     inline std::vector<std::string> Frame(std::string const& payload, std::uint64_t epoch,
-        std::uint32_t seq, bool full)
+        std::uint32_t seq, bool full, unsigned version = 1)
     {
         if (payload.size() > MaxBytes) return {};
         auto count = (payload.size() + ChunkSize - 1) / ChunkSize;
         auto key = std::to_string(epoch) + "\t" + std::to_string(seq) + "\t";
         std::vector<std::string> result;
-        result.push_back(std::string(Prefix) + "BEGIN\t" + key + (full ? "F\t" : "D\t") + std::to_string(count));
+        result.push_back(WirePrefix(version) + "BEGIN\t" + key + (full ? "F\t" : "D\t") + std::to_string(count));
         for (std::size_t i = 0; i < count; ++i)
-            result.push_back(std::string(Prefix) + "CHUNK\t" + key + std::to_string(i+1) + "\t" + payload.substr(i*ChunkSize, ChunkSize));
-        result.push_back(std::string(Prefix) + "END\t" + key + std::to_string(count));
+            result.push_back(WirePrefix(version) + "CHUNK\t" + key + std::to_string(i+1) + "\t" + payload.substr(i*ChunkSize, ChunkSize));
+        result.push_back(WirePrefix(version) + "END\t" + key + std::to_string(count));
         return result;
     }
+
+    // Observations are not quest state. Core hooks may be bypassed; only
+    // live slot disappearance/reappearance or a real event changes identity.
+    enum class QuestEvent : unsigned { Accepted, Rewarded, Abandoned };
+    template<class Guid> struct EventInbox
+    {
+        struct Event { Guid guid; std::uint32_t quest; QuestEvent kind; };
+        static inline std::mutex mutex;
+        static inline std::vector<Event> events;
+        static inline bool overflow = false;
+        static void Push(Guid guid, std::uint32_t quest, QuestEvent kind)
+        {
+            std::lock_guard lock(mutex);
+            if (events.size() < 1024) events.push_back({guid, quest, kind});
+            else overflow = true;
+        }
+        static auto Take()
+        {
+            std::lock_guard lock(mutex);
+            std::vector<Event> batch;
+            batch.swap(events);
+            bool lost = overflow;
+            overflow = false;
+            return std::make_pair(std::move(batch), lost);
+        }
+    };
+
+    struct Instances
+    {
+        struct Instance
+        {
+            std::uint64_t token, revision;
+            std::string value;
+            bool changed = false;
+            unsigned removal = 0; // unknown / rewarded / abandoned
+        };
+        std::uint64_t next = 0;
+        std::map<std::string, Instance> tracked;
+        void Note(std::string const& key, QuestEvent event)
+        {
+            auto it = tracked.find(key);
+            if (it == tracked.end()) return;
+            it->second.changed = true;
+            if (event != QuestEvent::Accepted)
+                it->second.removal = static_cast<unsigned>(event);
+        }
+        // Only call when starting a transaction; in-flight state remains frozen.
+        // R rows last one transaction and are subsequently deleted, not history.
+        void Enrich(Records& rows)
+        {
+            for (auto it = tracked.begin(); it != tracked.end(); )
+            {
+                if (!rows.contains(it->first) || it->second.changed)
+                {
+                    auto const& old = it->second;
+                    rows["R"+it->first.substr(1)] = std::to_string(old.token)+","+
+                        std::to_string(old.revision)+","+std::to_string(old.removal);
+                    it = tracked.erase(it);
+                }
+                else ++it;
+            }
+            for (auto& [key, value] : rows)
+            {
+                if (!key.starts_with("Q")) continue;
+                auto it = tracked.find(key);
+                if (it == tracked.end())
+                    it = tracked.emplace(key, Instance{++next, 1, value}).first;
+                else if (value != it->second.value)
+                {
+                    ++it->second.revision;
+                    it->second.value = value;
+                }
+                auto const& current = it->second;
+                value = std::to_string(current.token)+","+std::to_string(current.revision)+","+value;
+            }
+        }
+    };
 }
