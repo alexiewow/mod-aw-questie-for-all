@@ -900,3 +900,111 @@ preference; future QuestieLog will save and reapply it.
 
 Remote quest abandonment and the separate Playerbots obsolete-quest
 cleanup/exploration improvements are not included in this increment.
+
+## QFA.7 — authorised remote quest abandonment
+
+```ini
+AWQuestieForAll.AllowBotQuestAbandon = controlled
+```
+
+Requires the module, AWQP and the core addon channel to be enabled.
+No additional Questie dependency. The server policy is no (deny all),
+controlled (only the requester's verified Playerbots-manager-owned party
+bots; default), or all (any verified Playerbot in the current ordinary
+party). Invalid configuration denies all. Humans, including selfbots
+with real game sessions, are excluded regardless of GM rank or leadership.
+Unavailable or unverified headless sessions are excluded. Neither
+physical proximity nor the sharer's control of a quest is required:
+remote management follows the live ordinary-party roster, including
+different maps. Raid, BG/BF and unrelated characters are out of scope.
+No client-side overrides of abandonment policy.
+
+The QFA.6 manager authentication helper is now shared by both features.
+Without the Playerbots API, AWQP remains usable read-only. The server
+advertises capability bit 1 only for ready authorised bots. Old v1 and
+v2 catalogue clients remain unchanged (zero capability mask). The new v2
+client opts in with `AWQ TAB 2 TAB HELLO TAB nonce TAB ABANDON`; RESYNC
+preserves the negotiation. A client without this negotiation cannot
+perform abandonment. No changes to the native Questie protocol.
+
+### Protocol and validation
+
+The request is `AWQ TAB 2 TAB ABANDON TAB nonce TAB epoch TAB operationId
+TAB questId TAB targets`, where targets is a comma-separated list of
+`guid:instance:revision` (one to four unique explicit targets).
+Numbers are canonical positive decimal, with GUIDs, tokens and epochs
+kept as strings in Lua. No implicit server-side target selector and no
+client-supplied native slot. Length is at most 240 bytes including AWQ
+prefix. Ingress is the existing authenticated self-whisper; read-only
+requests cannot displace a pending operation. One pending operation per
+requester, bounded existing inbox and per-poll budget, expiry 15 seconds.
+Operation IDs increase per epoch; consume once, including denied batches,
+and never retry automatically. The request is rejected during an
+unfinished baseline/transaction or after the stream epoch changes.
+
+At execution revalidate ready requester, ordinary party identity,
+membership, same live group, headless verified bot identity, policy and
+control, scope, exact last published instance and revision, and match
+the freshly collected live row (other than the continuously ticking
+timer). Login/logout observations invalidate the affected roster epoch.
+Observed quest acceptance/reward/abandonment and overflow invalidate stale
+identities. Native slot is found uniquely in the live quest log, with a
+known template and active incomplete/complete/failed status row.
+
+The module invokes the pinned core's `HandleQuestLogRemoveQuest` on
+the bot session, preserving source-item/unequip restrictions, inventory
+cleanup, timed quest cleanup, PvP state, achievements, persistence and
+native hooks. Success requires both active slot and native status row to
+be absent afterward. Do not call partial Player::AbandonQuest or write
+slots/database rows directly. A native rejection is not retried.
+The native abandonment event is distributed immediately to all viewer
+streams, including other requests in the same world poll.
+
+Per-target reply: `AWQ TAB 2 TAB OP_RESULT TAB epoch TAB operationId TAB
+questId TAB targetGuid TAB status`. Examples: abandoned, not-controlled,
+policy-denied, human-target, not-party, stale-instance, stale-epoch,
+stale-scope, native-rejected, replay, busy, expired. Batch operations
+are independent, not atomic; one failure does not prevent other
+legitimate targets. A reply is not a quest update: the client waits for
+the authoritative catalogue removal (reason abandoned). The server
+does not infer a success from the client request or native void return.
+
+As in QFA.5b, direct Playerbots/GM paths can bypass lifecycle hooks;
+a completely identical direct removal and re-add between world polls
+with no observation cannot be distinguished without an upstream
+generation counter/hook. All observable events/changes and stale
+published rows are denied; this residual limitation is not claimed
+solved. No upstream patches are introduced.
+
+### QFA.7 acceptance
+
+1. Apply after accepted QFA.6 v1.1; run all three standard checks.
+   Set AllowBotQuestAbandon=controlled on Bloodworks and confirm QFA.7
+   startup shows Playerbots API=true and AWQP=true. Rebuild/restart.
+2. Install the updated AWQuestieProbe on both clients. Use the existing
+   Shooter/Pally/Alt party. /awq quest 47 on both. Pally should see
+   abandon=yes for Alt, Shooter should see abandon=no. Humans show no.
+3. Shooter: /awq abandon 47 Alt confirm. Expect not-controlled; Alt's
+   holding remains. Pally: /awq abandon 47 Shooter confirm. Expect
+   human-target; Shooter's holding remains. Explicit character syntax
+   deliberately sends a request even when advertised permission is no,
+   to test server authorization. The all selector sends only eligible
+   holders from the current catalogue; the server still validates each.
+4. Pally: /awq abandon 47 Alt confirm. Expect abandoned and exact
+   authoritative removal from both clients. Shooter/Pally's holdings
+   are unchanged. /awq quest 47 and native bot quests all verify.
+   Share the quest again and verify a new instance token.
+5. Repeat on an eligible bot quest with quest-bonded/source items and
+   (if available) a timed quest. Check the native item and timer
+   effects. Simulations verify handler dispatch and modeled cleanup,
+   not the actual inventory implementation.
+6. With server policy no, repeat an explicit Pally attempt on a bot
+   holding; expect policy-denied. With all, Shooter may abandon Alt's
+   active quest even though Pally controls Alt, but never a human's.
+   Restore controlled after testing. Config changes may reset epochs;
+   wait for a new full baseline before every operation.
+7. Optional multi-bot party: /awq abandon <questID> all confirm on an
+   agreed test quest, or use explicit character requests individually.
+   Confirm only the eligible targeted bots lose the holding. Automated
+   tests additionally exercise stale identity, replay, native rejection,
+   scope changes, invalid policy, mixed batches and concurrent requesters.

@@ -11,7 +11,7 @@ SlashCmdList={}
 dofile(root.."/tests/addon/AWQuestieProbe/AWQuestieProbe.lua")
 local p=AWQuestieCatalogueProbe
 frame:OnEvent("PLAYER_ENTERING_WORLD")
-assert(#sent==1 and sent[1][1]=="AWQ" and sent[1][2]:match("^2\tHELLO\t"))
+assert(#sent==1 and sent[1][1]=="AWQ" and sent[1][2]:match("^2\tHELLO\t[%w_-]+\tABANDON$"))
 local function r(s,sender,channel) p.Receive("AWQ",s,channel or "WHISPER",sender or "Pally") end
 local function welcome(e) r("2\tWELCOME\t"..p.nonce.."\t"..e) end
 local function txn(e,s,mode,data)
@@ -81,6 +81,34 @@ r("2\tEND\t6\t2\t1")
 assert(not p.valid)
 welcome("7")
 txn("7","1","F",first)
-r("2\tDISABLED\t7")
+-- Confirmed explicit and batch abandonment; never optimistically erase.
+local countBefore=#sent
+SlashCmdList.AWQUESTIEPROBE("abandon 62 Alt")
+assert(#sent==countBefore and not p.operation)
+SlashCmdList.AWQUESTIEPROBE("abandon 62 Alt confirm")
+assert(p.operation and sent[#sent][2]=="2\tABANDON\t"..p.nonce.."\t7\t1\t62\t2:1:1")
+local before=#sent
+SlashCmdList.AWQUESTIEPROBE("abandon 62 Alt confirm")
+assert(#sent==before)
+r("2\tOP_RESULT\t7\t1\t62\t2\tabandoned","Shooter")
+r("2\tOP_RESULT\t7\t2\t62\t2\tabandoned")
+assert(p.operation and p.rows["Q2:62"])
+r("2\tOP_RESULT\t7\t1\t62\t2\tnot-controlled")
+assert(not p.operation and p.rows["Q2:62"])
+welcome("8")
+local caps=roster:gsub("416c74,1,B,8,0","416c74,1,B,8,1").."M3=426f74,1,B,2,1|"
+txn("8","1","F",caps.."Q2:62="..q1.."|Q3:62="..q3.."|")
+assert(p.valid)
+SlashCmdList.AWQUESTIEPROBE("abandon 62 all confirm")
+assert(sent[#sent][2]=="2\tABANDON\t"..p.nonce.."\t8\t2\t62\t2:1:1,3:2:1")
+r("2\tOP_RESULT\t8\t2\t62\t2\tabandoned")
+assert(p.operation and p.rows["Q2:62"])
+r("2\tOP_RESULT\t8\t2\t62\t3\tnative-rejected")
+assert(not p.operation and p.rows["Q3:62"])
+txn("8","2","D","Q2:62=|R2:62=1,1,2|")
+assert(p.valid and not p.rows["Q2:62"] and p.rows["Q3:62"])
+r("2\tDISABLED\t8")
 assert(not p.valid and not p.epoch)
 print("QFA.5b Lua v2 atomic baseline/delta, metadata, token/revision, exact removal/reaccept, spoofing, gap, replay, invalid scope, incomplete transaction and disable passed")
+
+print("QFA.7 Lua: capability mask, confirmation, exact targets/tokens, batch results, spoof/replay denial and authoritative removal passed")

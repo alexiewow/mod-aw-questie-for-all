@@ -1,11 +1,11 @@
 -- Standalone diagnostic receiver (Lua 5.1 / WoW 3.3.5a).
--- Never consult Questie; never send mutation operations.
+-- Never consult Questie. Only explicit confirmed abandonment requests.
 local P = { rows = {}, valid = false, seq = 0, tries = 0 }
 AWQuestieCatalogueProbe = P
 local MAX_CHUNKS, MAX_BYTES = 512, 81920
 local function say(s) print("AWQ: " .. s) end
 local function invalidate()
-    P.rows, P.valid, P.assembly = {}, false, nil
+    P.rows, P.valid, P.assembly, P.operation = {}, false, nil, nil
 end
 local function nonce()
     P.serial = (P.serial or 0) + 1
@@ -18,7 +18,7 @@ local function hello(manual)
     invalidate()
     P.nonce, P.epoch, P.seq, P.retry = nonce(), nil, 0, false
     P.last = GetTime()
-    SendAddonMessage("AWQ", "2\tHELLO\t" .. P.nonce, "WHISPER", UnitName("player"))
+    SendAddonMessage("AWQ", "2\tHELLO\t" .. P.nonce .. "\tABANDON", "WHISPER", UnitName("player"))
 end
 local function recover()
     invalidate()
@@ -125,13 +125,13 @@ local function apply(a)
         local kind,guid,id=keytype(key)
         if kind=="M" then
             local name,ready,role,class,caps=v:match("^([0-9a-f]*),([01]),([BH?]),([^,]+),(%d+)$")
-            if not name or not hexdecode(name) or caps~="0" or
+            if not name or not hexdecode(name) or (caps~="0" and caps~="1") or (caps=="1" and (ready~="1" or role~="B")) or
                 (ready=="0" and (role~="?" or class~="?")) or
                 (ready=="1" and (role=="?" or not uint(class,255))) then return nil end
             members=members+1
         elseif kind=="Q" then
             local member=rows["M"..guid]
-            if not member or not member:match(",1,[BH],%d+,0$") then return nil end
+            if not member or not member:match(",1,[BH],%d+,[01]$") then return nil end
             local h=questrow(v)
             if not h then return nil end
             local old=P.rows[key] and questrow(P.rows[key])
@@ -198,6 +198,21 @@ function P.Receive(prefix, msg, channel, sender)
         if mode and status then say("Bot quest share preference "..mode..": "..status) end
         return
     end
+    if kind=="OP_RESULT" then
+        local id,quest,guid,status=rest:match("^(%d+)\t(%d+)\t(%d+)\t([a-z%-]+)$")
+        local op=P.operation
+        local allowed={abandoned=true,["native-rejected"]=true,["stale-instance"]=true,["stale-epoch"]=true,
+            ["stale-scope"]=true,["not-party"]=true,["not-held"]=true,["not-controlled"]=true,
+            ["human-target"]=true,["policy-denied"]=true,["unavailable-api"]=true,
+            ["not-playerbot"]=true,["not-negotiated"]=true,["invalid-state"]=true,unavailable=true,replay=true,expired=true,busy=true}
+        if not op or op.id~=id or op.quest~=quest or not guid or not op.targets[guid] or not allowed[status] then return end
+        say("Abandon "..op.targets[guid].." quest "..quest..": "..status)
+        op.targets[guid]=nil
+        if not next(op.targets) then P.operation=nil end
+        -- The authoritative transaction, not this acknowledgement, removes
+        -- the holding. A success does not authorize local optimistic changes.
+        return
+    end
     if kind == "META_DENIED" then
         say("Metadata unavailable for quest "..rest); return
     end
@@ -253,6 +268,10 @@ frame:SetScript("OnEvent",function(_,event,...)
     if event=="CHAT_MSG_ADDON" then P.Receive(...) else hello(true) end
 end)
 frame:SetScript("OnUpdate",function()
+    if P.operation and GetTime()-P.operation.started>20 then
+        say("Abandon result timeout; refreshing catalogue (no automatic retry)")
+        recover()
+    end
     if P.tries < 3 and P.last and GetTime()-P.last > (P.assembly and 30 or (P.valid and 25 or 5)) then recover() end
     if P.retry and P.tries<3 and (not P.last or GetTime()-P.last>=3) then
         P.retry=false; hello(false)
@@ -279,7 +298,7 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
                 local h,conditions=questrow(row)
                 local name=P.rows["M"..guid]:match("^([0-9a-f]*),")
                 say(hexdecode(name)..": "..textvalue(h[10]).." ("..lives[tonumber(h[3])+1]..
-                    ") instance="..h[1].." revision="..h[2])
+                    ") instance="..h[1].." revision="..h[2].." abandon="..(P.rows["M"..guid]:match(",1$") and "yes" or "no"))
                 for _,c in ipairs(conditions) do
                     say("  "..kinds[tonumber(c[1])+1].." "..c[3].." slot "..c[2]..": "..c[5].."/"..c[4]..
                         " satisfied="..c[6].." class="..c[7])
@@ -287,6 +306,37 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             end
         end
         if not found then say("Quest "..id.." not in current ready catalogue") end
+    elseif cmd:match("^abandon ") then
+        local id,name=cmd:match("^abandon (%d+) ([%w]+) confirm$")
+        if not id or not uint(id,4294967295) or id=="0" then
+            say("Use /awq abandon <questID> <character|all> confirm"); return
+        end
+        if not P.valid or P.assembly then say("Wait for authoritative baseline"); return end
+        if P.operation then say("An abandonment request is pending"); return end
+        local targets,fields={},{}
+        for key,row in pairs(P.rows) do
+            local guid,q=key:match("^Q(%d+):(%d+)$")
+            if q==id then
+                local member=P.rows["M"..guid]
+                local hex,cap=member:match("^([0-9a-f]*),1,[BH],%d+,([01])$")
+                local player=hex and hexdecode(hex)
+                if player and ((name:lower()=="all" and cap=="1") or
+                    (name:lower()~="all" and player:lower()==name:lower())) then
+                    local h=questrow(row)
+                    targets[guid]=player
+                    fields[#fields+1]=guid..":"..h[1]..":"..h[2]
+                end
+            end
+        end
+        if #fields==0 then say("No matching active quest holding"); return end
+        if #fields>4 then say("Too many targets"); return end
+        table.sort(fields)
+        P.opSerial=(P.opSerial or 0)+1
+        local op=tostring(P.opSerial)
+        local msg="2\tABANDON\t"..P.nonce.."\t"..P.epoch.."\t"..op.."\t"..id.."\t"..table.concat(fields,",")
+        if #msg>236 then say("Request too large; select individual bots"); return end
+        P.operation={id=op,quest=id,targets=targets,started=GetTime()}
+        SendAddonMessage("AWQ",msg,"WHISPER",UnitName("player"))
     elseif cmd:match("^policy ") then
         local mode=cmd:match("^policy ([a-z]+)$")
         if mode~="default" and mode~="no" and mode~="strategy" and mode~="all" then
@@ -312,5 +362,5 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             invalidate(); P.tries=1; P.last=GetTime()
             SendAddonMessage("AWQ","2\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
         else hello(true) end
-    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump, /awq policy all or /awq resync") end
+    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump, /awq policy all /awq abandon 62 Alt confirm or /awq resync") end
 end

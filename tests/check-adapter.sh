@@ -5,7 +5,7 @@ module=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$module/tests/stubs/AWQuestieTestCore.h.in" "$tmp/AWQuestieTestCore.h"
-for header in Chat ChatCommand Config DBCStores ReputationMgr Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr CommandScript WorldScript PlayerScript; do
+for header in Chat ChatCommand Config DBCStores ReputationMgr Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr QuestPackets CommandScript WorldScript PlayerScript; do
     printf '#include "AWQuestieTestCore.h"\n' > "$tmp/$header.h"
 done
 build_run() {
@@ -26,3 +26,11 @@ build_run
 "$tmp/awqp-adapter"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-v2-adapter.cpp.in" -o "$tmp/awqp-v2-adapter"
 "$tmp/awqp-v2-adapter"
+
+# QFA.7 standalone path and optional Playerbots adapter.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-standalone"
+"$tmp/abandon-standalone"
+sed 's/AWQuestieProbeCore.h/AWQuestieTestCore.h/' "$module/tests/stubs/AWQuestieShareTestPlayerbots.h.in" > "$tmp/AWQuestieShareTestPlayerbots.h"
+for header in PlayerbotAI PlayerbotMgr; do printf '#include "AWQuestieShareTestPlayerbots.h"\n' > "$tmp/$header.h"; done
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-playerbots"
+"$tmp/abandon-playerbots"

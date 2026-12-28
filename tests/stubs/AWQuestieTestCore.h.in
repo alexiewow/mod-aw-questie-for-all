@@ -2,6 +2,9 @@
 // Deliberately small simulation of the verified core API surface. It cannot
 // validate the actual core ABI, map scheduler, packet delivery or module build.
 #include <array>
+#include <functional>
+#include <cassert>
+#include <utility>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -21,7 +24,7 @@ constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUE
     QUEST_SPECIAL_FLAGS_PLAYER_KILL=32, QUEST_SPECIAL_FLAGS_TIMED=64;
 enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED, QUEST_STATUS_REWARDED };
 enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, CHAT_MSG_PARTY_LEADER, CHAT_MSG_RAID };
-enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
+enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL, CMSG_QUESTLOG_REMOVE_QUEST };
 
 struct QuestLocale
 {
@@ -103,13 +106,33 @@ struct WorldPacket
     ChatMsg type{};
     ObjectGuid from{}, to{};
     std::string wire;
+    uint32 opcode=0; std::vector<uint8> data;
+    WorldPacket()=default;
+    WorldPacket(ChatMsg t,ObjectGuid f,ObjectGuid dest,std::string value) : type(t),from(f),to(dest),wire(std::move(value)) {}
+    WorldPacket(uint32 op,std::size_t) : opcode(op) {}
+    WorldPacket& operator<<(uint8 v) { data.push_back(v); return *this; }
 };
+namespace WorldPackets::Quest
+{
+    struct QuestLogRemoveQuest
+    {
+        WorldPacket packet;
+        uint8 Slot=0;
+        explicit QuestLogRemoveQuest(WorldPacket&& p) : packet(std::move(p)) {}
+        void Read() { assert(packet.opcode==CMSG_QUESTLOG_REMOVE_QUEST && packet.data.size()==1); Slot=packet.data[0]; }
+    };
+}
 struct Player;
 struct WorldSession
 {
     Player* player{};
     bool headless{}, loading{}, logout{};
     int locale=0;
+    unsigned removeCalls=0;
+    uint8 removedSlot=255;
+    bool nativeReject=false;
+    std::function<void(Player*,uint32)> abandonHook;
+    void HandleQuestLogRemoveQuest(WorldPackets::Quest::QuestLogRemoveQuest&);
     int GetSessionDbLocaleIndex() const { return locale; }
     unsigned security = SEC_GAMEMASTER;
     std::vector<WorldPacket> packets;
@@ -181,6 +204,7 @@ struct Player
     std::array<uint32,MAX_QUEST_LOG_SIZE> slotStates{}, slotTimes{};
     ReputationMgr reputation;
     uint32 money=0;
+    unsigned nativeQuestItems=0, nativeTimed=0;
     uint32 GetQuestSlotState(uint16 slot) const {return slotStates.at(slot);}
     uint32 GetQuestSlotTime(uint16 slot) const {return slotTimes.at(slot);}
     ReputationMgr const& GetReputationMgr() const {return reputation;}
@@ -203,6 +227,18 @@ struct Player
     }
     QuestStatusMap& getQuestStatusMap() { return status; }
 };
+inline void WorldSession::HandleQuestLogRemoveQuest(WorldPackets::Quest::QuestLogRemoveQuest& packet)
+{
+    ++removeCalls;
+    removedSlot=packet.Slot;
+    assert(player && packet.Slot<MAX_QUEST_LOG_SIZE);
+    auto id=player->quests[packet.Slot];
+    if (nativeReject || !id) return;
+    player->nativeQuestItems=0; player->nativeTimed=0;
+    player->status.erase(id);
+    if (abandonHook) abandonHook(player,id);
+    player->quests[packet.Slot]=0;
+}
 namespace ObjectAccessor
 {
     inline std::map<ObjectGuid, Player*> players;
@@ -222,11 +258,12 @@ inline auto* sWorldSessionMgr = &sessionMgr;
 struct Config
 {
     bool enabled = true, automatic = true, awqp = false, shareOverride=true;
-    std::string shareMode="strategy";
+    std::string shareMode="strategy", abandonMode="controlled";
     template<class T> T GetOption(char const* key, T fallback) const
     {
         if constexpr (std::is_same_v<T,std::string>)
-            return std::string_view(key)=="AWQuestieForAll.BotsAutoAcceptQuests"?shareMode:fallback;
+            return std::string_view(key)=="AWQuestieForAll.BotsAutoAcceptQuests"?shareMode:
+                (std::string_view(key)=="AWQuestieForAll.AllowBotQuestAbandon"?abandonMode:fallback);
         else
         {
             if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
@@ -288,7 +325,7 @@ struct ChatHandler
 };
 
 // Production request hook uses only the pinned group-chat and login surface.
-enum { PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN,
+enum { PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LOGOUT,
     PLAYERHOOK_ON_PLAYER_QUEST_ACCEPT, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST, PLAYERHOOK_ON_QUEST_ABANDON };
 struct PlayerScript
 {
@@ -296,6 +333,7 @@ struct PlayerScript
     virtual ~PlayerScript() = default;
     virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Group*) { return true; }
     virtual void OnPlayerLogin(Player*) {}
+    virtual void OnPlayerLogout(Player*) {}
     virtual void OnPlayerQuestAccept(Player*,Quest const*) {}
     virtual void OnPlayerCompleteQuest(Player*,Quest const*) {}
     virtual void OnPlayerQuestAbandon(Player*,uint32) {}

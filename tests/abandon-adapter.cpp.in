@@ -1,0 +1,164 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+// Verify requests through the actual stream processor and simulated native
+// abandonment; the native build and item restrictions still require live testing.
+int main()
+{
+    config.awqp=true; config.automatic=false;
+    WorldSession sa,sb,sc,sd,se;
+    Player a(1,&sa),b(2,&sb),c(3,&sc),d(4,&sd),e(5,&se);
+    sb.headless=se.headless=true; // c is human even if AI exists
+    Group party; party.members={{1,"A"},{2,"B"},{3,"C"},{5,"E"}};
+    a.group=b.group=c.group=e.group=&party;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d},{5,&e}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd},{5,&se}};
+    Quest q; q.id=62; q.flags=QUEST_SPECIAL_FLAGS_KILL;
+    objectMgr.quests[62]=q; objectMgr.quests[63]=q;
+    for (auto p:{&a,&b,&c,&d,&e}) { p->quests[7]=62; p->status[62]=QUEST_STATUS_INCOMPLETE; }
+    b.quests[0]=63; b.status[63]=QUEST_STATUS_COMPLETE;
+    AWQuestieRequestChat hook;
+    sb.abandonHook=se.abandonHook=[&](Player* p,uint32 id){hook.OnPlayerQuestAbandon(p,id);};
+    AWStreams streams;
+    auto poll=[&]{streams.Poll();};
+    auto request=[&](ObjectGuid who,std::string const& wire)
+    { auto p=AP::Parse(wire); assert(p); AP::Inbox<ObjectGuid>::Push(who,std::move(*p)); };
+    auto has=[](std::string const& s,std::string_view x){return s.find(x)!=std::string::npos;};
+    auto collect=[&](WorldSession& session)
+    {
+        std::string wire;
+        for(auto const& p:session.packets) wire+=p.wire+"\n";
+        session.packets.clear(); return wire;
+    };
+    auto settle=[&](WorldSession& session)
+    {
+        std::string out;
+        for(int i=0;i<4;++i) {poll();out+=collect(session);}
+        return out;
+    };
+    for(auto bad:{"AWQ\t1\tABANDON\ta\t1\t1\t62\t2:1:1",
+        "AWQ\t2\tABANDON\ta\t1\t0\t62\t2:1:1",
+        "AWQ\t2\tABANDON\ta\t0\t1\t62\t2:1:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t2:1:1,2:2:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t2:1:1,",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t2:0:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t02:1:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t18446744073709551616:1:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t4294967296\t2:1:1",
+        "AWQ\t2\tABANDON\ta\t1\t1\t62\t2:1:1,3:1:1,4:1:1,5:1:1,6:1:1"})
+        assert(!AP::Parse(bad));
+    auto build=[](std::string nonce,unsigned epoch,unsigned op,std::string targets,uint32 quest=62)
+    {return "AWQ\t2\tABANDON\t"+nonce+"\t"+std::to_string(epoch)+"\t"+std::to_string(op)+"\t"+std::to_string(quest)+"\t"+targets;};
+#if !AWQ_PLAYERBOTS_API
+    request(1,"AWQ\t2\tHELLO\ta\tABANDON"); settle(sa);
+    assert(BuildAWView(&a,2,0,true).records.at("M2").ends_with(",0"));
+    request(1,build("a",1,1,"2:2:1")); auto denied=settle(sa);
+    assert(has(denied,"\t2\tunavailable-api") && sb.removeCalls==0 && b.quests[7]==62);
+    std::cout<<"QFA.7 standalone: no Playerbots API, remote mutation denied\n";
+#else
+    PlayerbotAI bai{&b},cai{&c},eai{&e};
+    PlayerbotMgr owner{&a,{{2,&b}}},other{&c,{{5,&e}}};
+    playerbotsMgr.ais={{2,&bai},{3,&cai},{5,&eai}};
+    playerbotsMgr.managers={{1,&owner},{3,&other}};
+    assert(BuildAWView(&a,2).records.at("M2").ends_with(",0")); // prior v2 client
+    auto view=BuildAWView(&a,2,0,true);
+    assert(view.records.at("M2").ends_with(",1") && view.records.at("M3").ends_with(",0") && view.records.at("M5").ends_with(",0"));
+    request(1,"AWQ\t2\tHELLO\ta\tABANDON"); auto initial=settle(sa);
+    assert(has(initial,"WELCOME\ta\t1") && has(initial,"Q2:62=2,1,"));
+    request(1,build("wrong",1,1,"2:2:1")); assert(!has(settle(sa),"OP_RESULT"));
+    request(1,build("a",1,1,"3:4:1,4:1:1,5:5:1"));
+    auto denial=settle(sa);
+    assert(has(denial,"\t3\thuman-target") && has(denial,"\t4\tnot-party") && has(denial,"\t5\tnot-controlled"));
+    assert(!sb.removeCalls && !sc.removeCalls && !sd.removeCalls && !se.removeCalls);
+    // Live counter changes invalidate old displayed revision, before the poll
+    // publishes new state. A historical token never authorizes another instance.
+    b.counts[7]=1; b.status[62].CreatureOrGOCount[0]=1;
+    request(1,build("a",1,2,"2:2:1")); auto stale=settle(sa);
+    assert(has(stale,"\t2\tstale-instance") && !sb.removeCalls);
+    request(1,build("a",1,3,"2:2:2")); sb.nativeReject=true;
+    auto failure=settle(sa); assert(has(failure,"\t2\tnative-rejected") && sb.removeCalls==1 && b.quests[7]==62);
+    sb.nativeReject=false;
+    request(1,build("a",1,3,"2:2:2")); auto replay=settle(sa);
+    assert(has(replay,"\t2\treplay") && sb.removeCalls==1);
+    // Real native acceptance/removal event invalidates same-looking replacement.
+    hook.OnPlayerQuestAbandon(&b,62); hook.OnPlayerQuestAccept(&b,&q);
+    request(1,build("a",1,4,"2:2:2")); auto replaced=settle(sa);
+    assert(has(replaced,"\t2\tstale-instance") && sb.removeCalls==1 && has(replaced,"Q2:62=6,1,"));
+    b.nativeQuestItems=2; b.nativeTimed=1;
+    request(1,build("a",1,5,"2:6:1,5:5:1")); auto mixed=settle(sa);
+    assert(has(mixed,"\t2\tabandoned") && has(mixed,"\t5\tnot-controlled") && has(mixed,"R2:62=6,1,2"));
+    assert(sb.removeCalls==2 && sb.removedSlot==7 && !b.quests[7] && b.quests[0]==63 && !b.status.contains(62) &&
+        !b.nativeQuestItems && !b.nativeTimed && e.quests[7]==62);
+    // Both a policy change and a new roster epoch invalidate previous authority.
+    b.quests[7]=62; b.status[62]=QUEST_STATUS_FAILED; b.counts[7]=0; hook.OnPlayerQuestAccept(&b,&q); settle(sa);
+    config.abandonMode="no";
+    request(1,build("a",1,6,"2:7:1")); auto no=settle(sa);
+    assert(has(no,"\t2\tpolicy-denied") && has(no,"WELCOME\ta\t2") && sb.removeCalls==2);
+    request(1,build("a",1,7,"2:2:1")); auto epoch=settle(sa);
+    assert(has(epoch,"\t2\tstale-epoch") && sb.removeCalls==2);
+    config.abandonMode="invalid"; assert(AbandonPermission(&a,&b,AbandonPolicy())==std::string_view("policy-denied"));
+    config.abandonMode="all"; auto all=settle(sa);
+    assert(has(all,"WELCOME\ta\t3") && BuildAWView(&a,2,0,true).records.at("M5").ends_with(",1"));
+    // e is controlled by C, not A; all policy permits it, never C himself.
+    assert(!AbandonPermission(&a,&e,AbandonPolicy()));
+    assert(AbandonPermission(&a,&c,AbandonPolicy())==std::string_view("human-target"));
+    request(1,build("a",3,1,"5:5:1")); auto accepted=settle(sa);
+    assert(has(accepted,"\t5\tabandoned") && !e.quests[7] && se.removeCalls==1);
+    // Ownership changes before execution; no permission from cached roster.
+    config.abandonMode="controlled"; settle(sa);
+    owner.bots.clear();
+    request(1,build("a",4,1,"2:2:1")); auto changed=settle(sa);
+    assert(has(changed,"\t2\tnot-controlled") && sb.removeCalls==2);
+    // Session replacement within a poll resets scope even with the same GUID.
+    owner.bots[2]=&b; settle(sa);
+    hook.OnPlayerLogout(&b); hook.OnPlayerLogin(&b);
+    request(1,build("a",6,1,"2:2:1")); auto session=settle(sa);
+    assert(has(session,"stale-scope") && sb.removeCalls==2);
+    // No headless impersonation, no master enable bypass.
+    config.enabled=false; request(1,build("a",7,1,"2:2:1")); settle(sa);
+    assert(sb.removeCalls==2 && b.quests[7]==62);
+    // A separate pair of streams demonstrates a ticking timed quest, two
+    // simultaneous requesters and no duplicate native call.
+    config.enabled=true; config.abandonMode="all";
+    AWStreams pair;
+    b.status[62]=QUEST_STATUS_INCOMPLETE; b.status[62].Timer=40000;
+    objectMgr.quests[62].flags|=QUEST_SPECIAL_FLAGS_TIMED;
+    objectMgr.quests[62].timeAllowed=60;
+    request(1,"AWQ\t2\tHELLO\ta2\tABANDON"); request(3,"AWQ\t2\tHELLO\tc2\tABANDON");
+    for(int i=0;i<4;++i) pair.Poll();
+    auto aFirst=collect(sa),cFirst=collect(sc);
+    assert(has(aFirst,"WELCOME\ta2\t1") && has(cFirst,"WELCOME\tc2\t2"));
+    assert(has(aFirst,"Q2:62=2,1,") && has(cFirst,"Q2:62=2,1,"));
+    b.status[62].Timer=39000; // only continuous timer changed
+    request(1,build("a2",1,1,"2:2:1"));
+    request(3,build("c2",2,1,"2:2:1"));
+    for(int i=0;i<4;++i) pair.Poll();
+    auto both=collect(sa)+collect(sc);
+    assert(has(both,"\t2\tabandoned") && has(both,"\t2\tnot-held") && sb.removeCalls==3);
+    b.quests[7]=62; b.status[62]=QUEST_STATUS_COMPLETE; hook.OnPlayerQuestAccept(&b,&q);
+    for(int i=0;i<4;++i) pair.Poll();
+    collect(sa); collect(sc);
+    auto expired=AP::Parse(build("a2",1,2,"2:5:1"));
+    expired->received-=AP::OperationLifetime+std::chrono::seconds(1);
+    AP::Inbox<ObjectGuid>::Push(1,std::move(*expired));
+    for(int i=0;i<4;++i) pair.Poll();
+    assert(has(collect(sa),"\t2\texpired") && sb.removeCalls==3);
+    // Old v2 transport is still usable but cannot mutate without opt-in.
+    AWStreams legacy;
+    request(1,"AWQ\t2\tHELLO\tlegacy");
+    for(int i=0;i<4;++i) legacy.Poll();
+    auto old=collect(sa);
+    assert(has(old,"WELCOME\tlegacy\t1") && has(old,"M2=32,1,B,1,0"));
+    request(1,build("legacy",1,1,"2:2:1"));
+    for(int i=0;i<4;++i) legacy.Poll();
+    assert(has(collect(sa),"\t2\tnot-negotiated") && sb.removeCalls==3);
+    // Unverified headless session and ambiguous ownership both fail closed.
+    config.abandonMode="controlled";
+    owner.bots[2]=&b; other.bots[2]=&b;
+    assert(AbandonPermission(&a,&b,AbandonPolicy())==std::string_view("not-controlled"));
+    other.bots.erase(2); playerbotsMgr.ais.erase(2);
+    assert(AbandonPermission(&a,&b,AbandonPolicy())==std::string_view("not-playerbot"));
+    std::cout<<"QFA.7 adapter: controlled/all/no, mixed targets, human/cross-party denial, stale instance/epoch, native cleanup/refusal, replay, ownership/session change, timed quest, simultaneous requests, expiry and old-client fallback passed\n";
+#endif
+}

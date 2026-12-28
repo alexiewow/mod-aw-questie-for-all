@@ -1,5 +1,10 @@
 #include "AWQuestieWire.h"
 #include "AWQuestieProtocol.h"
+#include "AWQuestieAbandon.h"
+#include "AWQuestieBotAccess.h"
+#if AWQ_PLAYERBOTS_API
+#include "QuestPackets.h"
+#endif
 #include "AWQuestieRequest.h"
 #include "AWQuestieSync.h"
 #include "AWQuestieState.h"
@@ -429,6 +434,56 @@ namespace
         return row;
     }
 
+    namespace Abandon=AWQuestie::Abandon;
+    namespace Bots=AWQuestie::BotAccess;
+    Abandon::Policy AbandonPolicy()
+    {
+        return Abandon::Parse(sConfigMgr->GetOption<std::string>("AWQuestieForAll.AllowBotQuestAbandon","controlled"));
+    }
+    // Only live ordinary-party bots; no GM, party leader or addon shortcut.
+    char const* AbandonPermission(Player* requester, Player* target, Abandon::Policy policy)
+    {
+        auto* party=OrdinaryParty(requester);
+        if (!Human(requester) || !party || !target || target->GetGroup()!=party ||
+            !party->IsMember(target->GetGUID())) return "not-party";
+        if (!Ready(target)) return "unavailable";
+        if (target==requester || !target->GetSession()->IsHeadless()) return "human-target";
+        if (policy==Abandon::Policy::No || policy==Abandon::Policy::Invalid) return "policy-denied";
+        if (!AWQ_PLAYERBOTS_API) return "unavailable-api";
+        if (!Bots::Verified(target)) return "not-playerbot";
+        if (policy==Abandon::Policy::Controlled)
+        {
+            auto owner=Bots::Controller(target);
+            if (!owner || *owner!=requester->GetGUID()) return "not-controlled";
+        }
+        return nullptr;
+    }
+    ObjectGuid PartyIdentity(Player* requester)
+    {
+        auto* group=OrdinaryParty(requester);
+        return group ? group->GetGUID() : ObjectGuid{};
+    }
+    // Resolve only through the live roster, never construct arbitrary GUIDs
+    // from untrusted client input or search an unrelated player by name.
+    Player* AbandonTarget(Player* requester,std::string const& guid)
+    {
+        if (auto* party=OrdinaryParty(requester))
+            for (auto const& member:party->GetMemberSlots())
+                if (AP::GuidText(member.guid)==guid)
+                    return ObjectAccessor::FindPlayer(member.guid);
+        return nullptr;
+    }
+    // The timer is a continuously ticking native condition. Require all
+    // other live row fields to match; a ticking timer alone is not a new
+    // quest instance. Lifecycle, slot and all non-timer counters still match.
+    std::string WithoutTimer(std::string const& row)
+    {
+        auto at=row.find(";8,");
+        if (at==std::string::npos) return row;
+        auto end=row.find(';',at+1);
+        return row.substr(0,at)+(end==std::string::npos ? "" : row.substr(end));
+    }
+
     struct AWView
     {
         AP::Records records;
@@ -436,7 +491,7 @@ namespace
         bool metaEligible = false;
     };
 
-    AWView BuildAWView(Player* receiver, unsigned version = 1, uint32 metadata = 0)
+    AWView BuildAWView(Player* receiver, unsigned version = 1, uint32 metadata = 0, bool management=false)
     {
         AWView view;
         int locale = receiver->GetSession()->GetSessionDbLocaleIndex();
@@ -448,7 +503,8 @@ namespace
             std::string value = AP::Hex(member.name) + "," + (member.state ? "1" : "0") + "," +
                 (member.state && Ready(source) ? (source->GetSession()->IsHeadless() ? "B" : "H") : "?");
             if (version == 2)
-                value += "," + (member.state && Ready(source) ? std::to_string(source->getClass()) : "?") + ",0";
+                value += "," + (member.state && Ready(source) ? std::to_string(source->getClass()) : "?") + "," +
+                    std::to_string(management && member.state && !AbandonPermission(receiver,source,AbandonPolicy()) ? Abandon::Capability : 0);
             view.records[key] = value;
             view.scope[key] = value;
             if (!member.state) continue;
@@ -492,9 +548,10 @@ namespace
         struct Stream
         {
             std::string nonce;
-            std::uint64_t epoch = 0;
+            std::uint64_t epoch = 0, lastOperation = 0;
+            ObjectGuid party{};
             uint32 seq = 0, cooldown = 0, idle = 0;
-            bool full = true;
+            bool full = true, management=false;
             unsigned version = 1;
             uint32 metadata = 0;
             bool resetRequired = false;
@@ -510,6 +567,8 @@ namespace
         void Reset(Player* player, Stream& s)
         {
             s.epoch = ++epochCounter;
+            s.lastOperation=0;
+            s.party=PartyIdentity(player);
             s.seq = 0;
             s.full = true;
             s.published.clear();
@@ -523,18 +582,105 @@ namespace
             s.resetRequired = false;
             SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch));
         }
+        void DrainEvents()
+        {
+            auto [events,lostEvents]=AP::EventInbox<ObjectGuid>::Take();
+            for (auto& [guid,stream]:streams)
+            {
+                if (stream.version!=2) continue;
+                if (lostEvents) stream.resetRequired=true;
+                for (auto const& event:events)
+                {
+                    if (event.kind==AP::QuestEvent::SessionChanged)
+                    {
+                        if (event.guid==guid || stream.scope.contains("M"+AP::GuidText(event.guid)))
+                            stream.resetRequired=true;
+                    }
+                    else stream.instances.Note("Q"+AP::GuidText(event.guid)+":"+std::to_string(event.quest),event.kind);
+                }
+            }
+        }
+        char const* RemoveOne(Player* receiver,Stream& s,AP::Request const& req,AP::AbandonTarget const& wanted)
+        {
+            // Revalidate separately for each explicit target, including after
+            // the previous target's native hooks execute.
+            DrainEvents();
+            if (s.resetRequired || s.party!=PartyIdentity(receiver)) return "stale-scope";
+            auto* target=AbandonTarget(receiver,wanted.guid);
+            if (auto error=AbandonPermission(receiver,target,AbandonPolicy())) return error;
+            if (!InLog(target,req.quest)) return "not-held";
+            auto live=BuildAWView(receiver,s.version,0,s.management);
+            if (live.scope!=s.scope) return "stale-scope";
+            auto key="Q"+wanted.guid+":"+std::to_string(req.quest);
+            auto row=live.records.find(key);
+            auto instance=s.instances.tracked.find(key);
+            if (row==live.records.end() || instance==s.instances.tracked.end() || !s.published.contains(key) ||
+                instance->second.changed || instance->second.token!=wanted.token ||
+                instance->second.revision!=wanted.revision ||
+                WithoutTimer(row->second)!=WithoutTimer(instance->second.value))
+                return "stale-instance";
+#if AWQ_PLAYERBOTS_API
+            // Find a unique live slot; don't trust a slot index from a client.
+            std::optional<uint8> slot;
+            for (uint8 i=0;i<MAX_QUEST_LOG_SIZE;++i)
+                if (target->GetQuestSlotQuestId(i)==req.quest)
+                {
+                    if (slot) return "invalid-state";
+                    slot=i;
+                }
+            auto const& statuses=target->getQuestStatusMap();
+            if (!slot || !sObjectMgr->GetQuestTemplate(req.quest) || !statuses.contains(req.quest))
+                return "invalid-state";
+            auto status=statuses.at(req.quest).Status;
+            if (status!=QUEST_STATUS_INCOMPLETE && status!=QUEST_STATUS_COMPLETE && status!=QUEST_STATUS_FAILED)
+                return "invalid-state";
+            // All native cleanup, inventory restrictions and quest hooks are
+            // handled by the core, including timed and quest-bonded items.
+            WorldPacket packet(CMSG_QUESTLOG_REMOVE_QUEST,1);
+            packet << uint8(*slot);
+            WorldPackets::Quest::QuestLogRemoveQuest native(std::move(packet));
+            native.Read();
+            target->GetSession()->HandleQuestLogRemoveQuest(native);
+            bool removed=!InLog(target,req.quest) && !target->getQuestStatusMap().contains(req.quest);
+            // The native handler queues OnPlayerQuestAbandon. Distribute it
+            // immediately, so another viewer's request in the same world poll
+            // cannot match a pre-removal instance.
+            DrainEvents();
+            if (removed)
+                LOG_INFO("module","QFA.7 abandon: requester={} target={} quest={} result=abandoned",
+                    AP::GuidText(receiver->GetGUID()),wanted.guid,req.quest);
+            return removed ? "abandoned" : "native-rejected";
+#else
+            return "unavailable-api";
+#endif
+        }
+        void ExecuteAbandon(Player* receiver,Stream& s,AP::Request const& req)
+        {
+            char const* common=nullptr;
+            if (req.epoch!=s.epoch || req.nonce!=s.nonce || s.version!=2) common="stale-epoch";
+            else if (!s.management) common="not-negotiated";
+            else if (req.operation<=s.lastOperation) common="replay";
+            else
+            {
+                // Consume the ID even for rejected requests. Never replay a
+                // partially successful batch/failed native operation.
+                s.lastOperation=req.operation;
+                if (std::chrono::steady_clock::now()-req.received>AP::OperationLifetime) common="expired";
+                else if (s.full || !s.frames.empty()) common="busy";
+                else if (s.resetRequired || s.party!=PartyIdentity(receiver)) common="stale-scope";
+            }
+            for (auto const& target:req.targets)
+            {
+                auto result=common ? common : RemoveOne(receiver,s,req,target);
+                SendAW(receiver,AP::WirePrefix(s.version)+"OP_RESULT\t"+std::to_string(s.epoch)+"\t"+
+                    std::to_string(req.operation)+"\t"+std::to_string(req.quest)+"\t"+target.guid+"\t"+result);
+            }
+        }
     public:
         void Poll()
         {
             auto [requests, logins] = AP::Inbox<ObjectGuid>::Take();
-            auto [events, lostEvents] = AP::EventInbox<ObjectGuid>::Take();
-            for (auto& [guid, stream] : streams)
-            {
-                if (stream.version != 2) continue;
-                if (lostEvents) stream.resetRequired = true;
-                for (auto const& event : events)
-                    stream.instances.Note("Q"+AP::GuidText(event.guid)+":"+std::to_string(event.quest), event.kind);
-            }
+            DrainEvents();
             for (auto guid : logins) streams.erase(guid);
             if (requests.empty() && streams.empty()) return;
             bool channel = sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL);
@@ -564,13 +710,7 @@ namespace
                 if (req.type != AP::RequestType::Hello &&
                     (req.nonce != it->second.nonce || req.version != it->second.version)) continue;
                 auto const& waiting=it->second.request;
-                if (waiting)
-                {
-                    bool oldHandshake=waiting->type==AP::RequestType::Hello || waiting->type==AP::RequestType::Resync;
-                    bool newHandshake=req.type==AP::RequestType::Hello || req.type==AP::RequestType::Resync;
-                    if ((oldHandshake && !newHandshake) ||
-                        (waiting->type==AP::RequestType::Policy && req.type==AP::RequestType::Meta)) continue;
-                }
+                if (waiting && AP::KeepPending(*waiting,req)) continue;
                 it->second.request = std::move(req);
             }
             // Round-robin global and per-recipient budgets. Only value data is
@@ -586,12 +726,18 @@ namespace
                 auto& s = streams.at(guid);
                 auto* receiver = online.at(guid);
                 if (s.cooldown) --s.cooldown;
-                if (s.request && !s.cooldown)
+                if (s.request && !s.cooldown &&
+                    (s.request->type!=AP::RequestType::Abandon || budget>=s.request->targets.size()))
                 {
                     auto req = std::move(*s.request);
                     s.request.reset();
                     s.cooldown = 2;
-                    if (req.type == AP::RequestType::Policy)
+                    if (req.type==AP::RequestType::Abandon)
+                    {
+                        ExecuteAbandon(receiver,s,req);
+                        budget-=req.targets.size();
+                    }
+                    else if (req.type == AP::RequestType::Policy)
                     {
                         namespace Share=AWQuestie::Sharing;
                         auto realm=Share::Parse(sConfigMgr->GetOption<std::string>("AWQuestieForAll.BotsAutoAcceptQuests","strategy"));
@@ -612,6 +758,7 @@ namespace
                     }
                     else
                     {
+                        if (req.type==AP::RequestType::Hello) s.management=req.management;
                         s.nonce = req.nonce;
                         s.version = req.version;
                         Reset(receiver, s);
@@ -619,13 +766,13 @@ namespace
                     }
                 }
                 if (!s.epoch || !budget) continue;
-                auto view = BuildAWView(receiver, s.version, s.metadata);
-                if (s.resetRequired || (!s.scope.empty() && view.scope != s.scope))
+                auto view = BuildAWView(receiver, s.version, s.metadata,s.management);
+                if (s.resetRequired || s.party!=PartyIdentity(receiver) || (!s.scope.empty() && view.scope != s.scope))
                 {
                     // Never continue queued packets for a changed roster or
                     // readiness scope. New epoch invalidates the old view.
                     Reset(receiver, s);
-                    view = BuildAWView(receiver, s.version);
+                    view = BuildAWView(receiver, s.version,0,s.management);
                     --budget;
                 }
                 s.scope = view.scope;
@@ -916,7 +1063,7 @@ namespace
     {
     public:
         AWQuestieRequestChat() : PlayerScript("AWQuestieRequestChat", {
-            PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN,
+            PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LOGOUT,
             PLAYERHOOK_ON_PLAYER_QUEST_ACCEPT, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST,
             PLAYERHOOK_ON_QUEST_ABANDON }) {}
 
@@ -946,8 +1093,17 @@ namespace
         void OnPlayerQuestAbandon(Player* player, uint32 quest) override
         { Observe(player, quest, AP::QuestEvent::Abandoned); }
 
+        void OnPlayerLogout(Player* player) override
+        {
+            if (player && AWProtocolEnabled())
+                AP::EventInbox<ObjectGuid>::Push(player->GetGUID(),0,AP::QuestEvent::SessionChanged);
+            if (player && player->GetSession() && !player->GetSession()->IsHeadless())
+                AP::Inbox<ObjectGuid>::Login(player->GetGUID());
+        }
         void OnPlayerLogin(Player* player) override
         {
+            if (player && AWProtocolEnabled())
+                AP::EventInbox<ObjectGuid>::Push(player->GetGUID(),0,AP::QuestEvent::SessionChanged);
             if (player && player->GetSession() && !player->GetSession()->IsHeadless())
                 AP::Inbox<ObjectGuid>::Login(player->GetGUID());
             if (AutoEnabled() && player && player->GetSession() && !player->GetSession()->IsHeadless())
@@ -977,6 +1133,8 @@ namespace
                 reload ? "reloaded" : "initialised", AWProtocolEnabled() ? "enabled" : "disabled");
             LOG_INFO("module", "AWQuestieForAll QFA.5b v1.0 {} - AWQP v2 metadata and observed lifecycle",
                 reload ? "reloaded" : "initialised");
+            LOG_INFO("module", "AWQuestieForAll QFA.7 v1.0 {} - bot quest abandonment policy={} Playerbots API={} AWQP={}",
+                reload ? "reloaded" : "initialised",Abandon::Name(AbandonPolicy()),bool(AWQ_PLAYERBOTS_API),AWProtocolEnabled());
         }
 
         void OnUpdate(uint32 diff) override

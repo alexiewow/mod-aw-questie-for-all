@@ -1,8 +1,9 @@
 #pragma once
 #include "AWQuestieSharePolicy.h"
-// QFA.5a: bounded read-only transport; no mutation requests.
+// Bounded catalogue transport and explicitly targeted mutation requests.
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -20,10 +21,58 @@ namespace AWQuestie::Protocol
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
     inline std::string WirePrefix(unsigned version)
     { return version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
-    enum class RequestType { Hello, Resync, Meta, Policy };
-    struct Request { RequestType type; std::string nonce; unsigned version = 1; std::uint32_t quest = 0; Sharing::Mode policy = Sharing::Mode::Default; };
+    enum class RequestType { Hello, Resync, Meta, Policy, Abandon };
+    struct AbandonTarget
+    {
+        std::string guid;
+        std::uint64_t token=0, revision=0;
+    };
+    constexpr std::size_t MaxAbandonTargets=4;
+    constexpr auto OperationLifetime=std::chrono::seconds(15);
+    inline bool Decimal(std::string_view value,std::uint64_t& result)
+    {
+        if (value.empty() || value.size()>20 || value.front()=='0') return false;
+        auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),result);
+        return error==std::errc{} && end==value.data()+value.size() && result!=0;
+    }
+    inline std::optional<std::vector<std::string_view>> Fields(std::string_view value,char delim,std::size_t count)
+    {
+        std::vector<std::string_view> fields;
+        for (;;)
+        {
+            if (fields.size()==count) return {};
+            auto pos=value.find(delim);
+            fields.push_back(value.substr(0,pos));
+            if (pos==std::string_view::npos) break;
+            value.remove_prefix(pos+1);
+        }
+        return fields.size()==count ? std::optional(std::move(fields)) : std::nullopt;
+    }
+    struct Request
+    {
+        RequestType type;
+        std::string nonce;
+        unsigned version=1;
+        std::uint32_t quest=0;
+        Sharing::Mode policy=Sharing::Mode::Default;
+        std::uint64_t epoch=0, operation=0;
+        std::vector<AbandonTarget> targets{};
+        bool management=false;
+        std::chrono::steady_clock::time_point received=std::chrono::steady_clock::now();
+    };
+    inline bool IsHandshake(RequestType type)
+    { return type==RequestType::Hello || type==RequestType::Resync; }
+    // Never displace an already queued operation with a read or a second
+    // operation. Handshake supersedes it; the old epoch becomes unusable.
+    inline bool KeepPending(Request const& old, Request const& incoming)
+    {
+        if (IsHandshake(old.type) && !IsHandshake(incoming.type)) return true;
+        if (old.type==RequestType::Abandon && !IsHandshake(incoming.type)) return true;
+        return old.type==RequestType::Policy && incoming.type==RequestType::Meta;
+    }
     inline std::optional<Request> Parse(std::string_view msg)
     {
+        if (msg.size()>240) return {};
         unsigned version = msg.starts_with("AWQ\t2\t") ? 2 : 1;
         if (!msg.starts_with(WirePrefix(version))) return {};
         msg.remove_prefix(Prefix.size());
@@ -32,8 +81,46 @@ namespace AWQuestie::Protocol
         else if (msg.starts_with("RESYNC\t")) { type = RequestType::Resync; msg.remove_prefix(7); }
         else if (version == 2 && msg.starts_with("META\t")) { type = RequestType::Meta; msg.remove_prefix(5); }
         else if (version == 2 && msg.starts_with("POLICY\t")) { type = RequestType::Policy; msg.remove_prefix(7); }
+        else if (version == 2 && msg.starts_with("ABANDON\t")) { type = RequestType::Abandon; msg.remove_prefix(8); }
         else return {};
+        bool management=false;
+        // Opt in to capability-bearing catalogue rows. Older v2 clients
+        // continue to receive the existing zero capability mask.
+        if (version==2 && type==RequestType::Hello && msg.ends_with("\tABANDON"))
+        {
+            management=true;
+            msg.remove_suffix(8);
+        }
         std::uint32_t quest = 0;
+        std::uint64_t epoch=0,operation=0;
+        std::vector<AbandonTarget> targets;
+        if (type==RequestType::Abandon)
+        {
+            auto fields=Fields(msg,'\t',5);
+            if (!fields) return {};
+            std::uint64_t id=0;
+            if (!Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation) ||
+                !Decimal((*fields)[3],id) || id>UINT32_MAX) return {};
+            quest=static_cast<std::uint32_t>(id);
+            auto rest=(*fields)[4];
+            std::set<std::string> seen;
+            for (;;)
+            {
+                if (targets.size()==MaxAbandonTargets) return {};
+                auto sep=rest.find(',');
+                auto target=Fields(rest.substr(0,sep),':',3);
+                AbandonTarget t;
+                std::uint64_t guid=0;
+                if (!target || !Decimal((*target)[0],guid) || !Decimal((*target)[1],t.token) ||
+                    !Decimal((*target)[2],t.revision)) return {};
+                t.guid=std::string((*target)[0]);
+                if (!seen.insert(t.guid).second) return {};
+                targets.push_back(std::move(t));
+                if (sep==std::string_view::npos) break;
+                rest.remove_prefix(sep+1);
+            }
+            msg=(*fields)[0];
+        }
         Sharing::Mode policy=Sharing::Mode::Default;
         if (type == RequestType::Policy)
         {
@@ -57,7 +144,7 @@ namespace AWQuestie::Protocol
         for (char c : msg)
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_')) return {};
-        return Request{type, std::string(msg), version, quest, policy};
+        return Request{type, std::string(msg), version, quest, policy, epoch, operation, std::move(targets), management};
     }
     template<class Guid> struct Inbox
     {
@@ -74,13 +161,7 @@ namespace AWQuestie::Protocol
         {
             std::lock_guard lock(mutex);
             auto it = pending.find(guid);
-            if (it != pending.end())
-            {
-                bool oldHandshake=it->second.type==RequestType::Hello || it->second.type==RequestType::Resync;
-                bool newHandshake=req.type==RequestType::Hello || req.type==RequestType::Resync;
-                if ((oldHandshake && !newHandshake) ||
-                    (it->second.type==RequestType::Policy && req.type==RequestType::Meta)) return;
-            }
+            if (it != pending.end() && KeepPending(it->second,req)) return;
             if (pending.size() < MaxPending || it != pending.end())
                 pending.insert_or_assign(guid, std::move(req));
         }
@@ -150,7 +231,7 @@ namespace AWQuestie::Protocol
 
     // Observations are not quest state. Core hooks may be bypassed; only
     // live slot disappearance/reappearance or a real event changes identity.
-    enum class QuestEvent : unsigned { Accepted, Rewarded, Abandoned };
+    enum class QuestEvent : unsigned { Accepted, Rewarded, Abandoned, SessionChanged };
     template<class Guid> struct EventInbox
     {
         struct Event { Guid guid; std::uint32_t quest; QuestEvent kind; };

@@ -32,3 +32,8 @@ AWQuestieForAll.BotsAutoAcceptQuests = strategy
 # Permit a controller's AWQP session preference to override the realm
 # default for bots owned by their verified Playerbots manager.
 AWQuestieForAll.AllowQuestSharePolicyOverride = 1
+
+# Remote AWQP quest abandonment for verified ordinary-party Playerbots.
+# no = never; controlled = requester's own bots; all = any party bot.
+# Human clients are never eligible. Invalid value fails closed.
+AWQuestieForAll.AllowBotQuestAbandon = controlled

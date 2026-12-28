@@ -88,6 +88,17 @@ int main()
     assert(!whisper("AWQ\t2\tPOLICY\tvalid\tall"));
     auto [policy, noReset4] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
     assert(policy.size()==1 && policy.at(human.guid).policy==AWQuestie::Sharing::Mode::All && noReset4.empty());
+    auto operation="AWQ\t2\tABANDON\tvalid\t1\t1\t62\t2:5:1";
+    assert(!whisper(operation,&human,&other));
+    assert(!whisper(operation,&bot,&bot));
+    assert(!whisper("AWQ\t2\tABANDON\tvalid\t1\t1\t62\t2:5:1,2:5:1"));
+    auto [noOperation,noReset5]=AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(noOperation.empty() && noReset5.empty());
+    assert(!whisper(operation));
+    assert(!whisper("AWQ\t2\tMETA\tvalid\t62")); // read must not displace operation
+    assert(!whisper("AWQ\t2\tABANDON\tvalid\t1\t2\t62\t2:5:1"));
+    auto [op,noReset6]=AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(op.size()==1 && op.at(human.guid).operation==1 && op.at(human.guid).targets[0].guid=="2" && noReset6.empty());
     config.awqp=false; config.probe=true; a.security=SEC_GAMEMASTER;
 
     auto details = [](ObjectGuid recipient, ObjectGuid sharer, uint32 quest)

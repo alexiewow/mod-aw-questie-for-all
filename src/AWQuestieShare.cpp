@@ -1,6 +1,7 @@
 // QFA.6: only genuine unconsumed native shared-quest offers. No addon
 // request can nominate a bot, sharer or quest to accept.
 #include "AWQuestieSharePolicy.h"
+#include "AWQuestieBotAccess.h"
 #include "Config.h"
 #include "Group.h"
 #include "Log.h"
@@ -16,13 +17,9 @@
 #include "WorldSessionMgr.h"
 #include <atomic>
 #include <string>
-#if __has_include("PlayerbotMgr.h") && __has_include("PlayerbotAI.h")
-#include "PlayerbotMgr.h"
-#include "PlayerbotAI.h"
+#define AWQ_SHARE_PLAYERBOTS AWQ_PLAYERBOTS_API
+#if AWQ_SHARE_PLAYERBOTS
 #include "QuestPackets.h"
-#define AWQ_SHARE_PLAYERBOTS 1
-#else
-#define AWQ_SHARE_PLAYERBOTS 0
 #endif
 
 namespace
@@ -68,23 +65,6 @@ namespace
         return false;
     }
 
-    // Manager ownership, not account id, party leader, or the AI's mutable
-    // GetMaster() pointer. Consider online controllers outside the party too.
-    std::optional<ObjectGuid> Controller(Player* bot)
-    {
-        std::optional<ObjectGuid> result;
-        for (auto const& [account,session] : sWorldSessionMgr->GetAllSessions())
-        {
-            auto* candidate=session ? session->GetPlayer():nullptr;
-            if (!ShareReady(candidate) || session->IsHeadless()) continue;
-            auto* mgr=sPlayerbotsMgr.GetPlayerbotMgr(candidate);
-            if (!mgr || mgr->GetMaster()!=candidate || mgr->GetPlayerBot(bot->GetGUID())!=bot) continue;
-            if (result && *result!=candidate->GetGUID()) return {}; // ambiguous ownership
-            result=candidate->GetGUID();
-        }
-        return result;
-    }
-
     char const* ProcessOffer(Offer const& offer, Share::Mode& effective, char const*& decline)
     {
         if (!realmMode) return "invalid-config";
@@ -125,7 +105,7 @@ namespace
             return reason;
         };
         if (overrideAllowed)
-            if (auto controller=Controller(bot))
+            if (auto controller=AWQuestie::BotAccess::Controller(bot))
                 if (auto preference=Preferences::Get(*controller)) effective=*preference;
         bool strategy=effective==Share::Mode::Strategy &&
             (ai->HasStrategy("quest",BOT_STATE_NON_COMBAT) || ai->HasStrategy("accept all quests",BOT_STATE_NON_COMBAT));
