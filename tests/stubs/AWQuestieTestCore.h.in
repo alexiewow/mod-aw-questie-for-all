@@ -15,7 +15,7 @@ using ObjectGuid = std::uint64_t;
 constexpr uint16 MAX_QUEST_LOG_SIZE = 25;
 constexpr uint8 QUEST_OBJECTIVES_COUNT = 4, QUEST_ITEM_OBJECTIVES_COUNT = 6;
 constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT = 4;
-enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED };
+enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED, QUEST_STATUS_REWARDED };
 enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY };
 enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
 
@@ -27,9 +27,10 @@ struct Quest
     std::array<uint32,6> RequiredItemCount{};
     uint32 flags = QUEST_SPECIAL_FLAGS_KILL;
     bool HasSpecialFlag(uint32 flag) const { return flags & flag; }
-    uint32 GetPlayersSlain() const { return 0; }
-    uint32 GetRepObjectiveFaction() const { return 0; }
-    uint32 GetRepObjectiveFaction2() const { return 0; }
+    uint32 playersSlain = 0, rep1 = 0, rep2 = 0;
+    uint32 GetPlayersSlain() const { return playersSlain; }
+    uint32 GetRepObjectiveFaction() const { return rep1; }
+    uint32 GetRepObjectiveFaction2() const { return rep2; }
     int money = 0;
     int GetRewOrReqMoney() const { return money; }
     std::string GetTitle() const { return "Test quest"; }
@@ -97,6 +98,7 @@ struct Player
     bool inWorld = true;
     std::array<uint32,MAX_QUEST_LOG_SIZE> quests{};
     std::array<uint16,MAX_QUEST_LOG_SIZE> counts{};
+    std::array<std::array<uint16,QUEST_OBJECTIVES_COUNT>,MAX_QUEST_LOG_SIZE> extraCounts{};
     QuestStatusMap status;
     Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
     ObjectGuid GetGUID() const { return guid; }
@@ -105,7 +107,8 @@ struct Player
     Group* GetGroup() const { return group; }
     std::string GetName() const { return std::to_string(guid); }
     uint32 GetQuestSlotQuestId(uint16 slot) const { return quests.at(slot); }
-    uint16 GetQuestSlotCounter(uint16 slot, uint8) const { return counts.at(slot); }
+    uint16 GetQuestSlotCounter(uint16 slot, uint8 counter) const
+    { return counter == 0 ? counts.at(slot) : extraCounts.at(slot).at(counter); }
     QuestStatus GetQuestStatus(uint32 id) const
     {
         auto it = status.find(id);

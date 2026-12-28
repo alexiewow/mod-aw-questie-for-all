@@ -1,5 +1,7 @@
 #include "AWQuestieWire.h"
 #include "AWQuestieSync.h"
+#include "AWQuestieState.h"
+#include "AWQuestieLegacyProjection.h"
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "Config.h"
@@ -101,36 +103,76 @@ namespace
     }
 
 #if AWQP_HAS_PLAYERBOTS
-    // QP.4 adds exactly one counted item objective. Preserve the real template
-    // slot (it need not be zero). Mixed/multiple objectives require their
-    // client-visible objective-index mapping, which is a separate stage.
-    uint8 SingleItemSlot(Quest const* quest)
+    using PartyState = std::vector<AWQuestie::CharacterState<ObjectGuid>>;
+
+    AWQuestie::QuestLifecycle Lifecycle(QuestStatus status)
     {
-        if (!quest)
-            return QUEST_ITEM_OBJECTIVES_COUNT;
-        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
-            if (quest->RequiredNpcOrGo[i] || quest->RequiredNpcOrGoCount[i])
-                return QUEST_ITEM_OBJECTIVES_COUNT;
-        uint8 slot = QUEST_ITEM_OBJECTIVES_COUNT;
-        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+        switch (status)
         {
-            if (!quest->RequiredItemId[i] && !quest->RequiredItemCount[i])
-                continue;
-            if (slot != QUEST_ITEM_OBJECTIVES_COUNT || !quest->RequiredItemId[i] || !quest->RequiredItemCount[i])
-                return QUEST_ITEM_OBJECTIVES_COUNT;
-            slot = i;
+            case QUEST_STATUS_NONE: return AWQuestie::QuestLifecycle::Unknown;
+            case QUEST_STATUS_INCOMPLETE: return AWQuestie::QuestLifecycle::Incomplete;
+            case QUEST_STATUS_COMPLETE: return AWQuestie::QuestLifecycle::Complete;
+            case QUEST_STATUS_FAILED: return AWQuestie::QuestLifecycle::Failed;
+            default: return AWQuestie::QuestLifecycle::Other;
         }
-        return slot;
+    }
+
+    // Read all occupied quest slots for an already selected character. This is
+    // deliberately independent of both the legacy wire limits and Questie
+    // objective ordering. Unsupported mechanics are not published in QFA.1.
+    AWQuestie::CharacterState<ObjectGuid> CollectCharacter(Player* player)
+    {
+        AWQuestie::CharacterState<ObjectGuid> state{player->GetGUID(), {}};
+        auto const& statuses = player->getQuestStatusMap();
+        for (uint16 logSlot = 0; logSlot < MAX_QUEST_LOG_SIZE; ++logSlot)
+        {
+            uint32 id = player->GetQuestSlotQuestId(logSlot);
+            if (!id)
+                continue;
+            AWQuestie::QuestState entry{};
+            entry.id = id;
+            entry.logSlot = logSlot;
+            entry.lifecycle = Lifecycle(player->GetQuestStatus(id));
+            if (Quest const* quest = sObjectMgr->GetQuestTemplate(id))
+            {
+                entry.templateKnown = true;
+                entry.kill = quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_KILL);
+                entry.cast = quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_CAST);
+                entry.explorationOrEvent = quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT);
+                entry.playersSlainRequired = quest->GetPlayersSlain();
+                entry.reputationFaction1 = quest->GetRepObjectiveFaction();
+                entry.reputationFaction2 = quest->GetRepObjectiveFaction2();
+                entry.rewardOrRequiredMoney = quest->GetRewOrReqMoney();
+                for (uint8 slot = 0; slot < QUEST_OBJECTIVES_COUNT; ++slot)
+                    if (quest->RequiredNpcOrGo[slot] || quest->RequiredNpcOrGoCount[slot])
+                        entry.counted.push_back({AWQuestie::SlotSource::NpcOrGameObject, slot,
+                            quest->RequiredNpcOrGo[slot], quest->RequiredNpcOrGoCount[slot],
+                            player->GetQuestSlotCounter(logSlot, slot)});
+
+                auto progress = statuses.find(id);
+                for (uint8 slot = 0; slot < QUEST_ITEM_OBJECTIVES_COUNT; ++slot)
+                    if (quest->RequiredItemId[slot] || quest->RequiredItemCount[slot])
+                    {
+                        std::optional<uint32> done;
+                        if (progress != statuses.end())
+                            done = progress->second.ItemCount[slot];
+                        entry.counted.push_back({AWQuestie::SlotSource::Item, slot,
+                            quest->RequiredItemId[slot], quest->RequiredItemCount[slot], done});
+                    }
+            }
+            state.quests.push_back(std::move(entry));
+        }
+        return state;
     }
 
     // Do not classify bots by account name, guild, or headless alone.
     // A player's manager owns bots explicitly added by that player; autonomous
     // random bots are held by RandomPlayerbotMgr instead. All human party
     // members (not just the bot owner) can receive these quest updates.
-    Sync::Objectives Collect(Player* receiver, ChatHandler* trace = nullptr,
+    PartyState CollectPartyState(Player* receiver, ChatHandler* trace = nullptr,
         ObjectGuid inspectBot = {}, uint32 inspectQuest = 0)
     {
-        Sync::Objectives desired;
+        PartyState state;
         Group* group = receiver->GetGroup();
         if (trace)
             trace->PSendSysMessage("QP.4 group: exists={} receiver-member={} bot-member={} raid={} BG={} BF={}",
@@ -138,7 +180,7 @@ namespace
                 group && group->isRaidGroup(), group && group->isBGGroup(), group && group->isBFGroup());
         if (!group || !group->IsMember(receiver->GetGUID()) ||
             group->isRaidGroup() || group->isBGGroup() || group->isBFGroup())
-            return desired;
+            return state;
 
         std::vector<PlayerbotMgr*> owners;
         for (auto const& member : group->GetMemberSlots())
@@ -179,74 +221,45 @@ namespace
             if (inspecting)
                 trace->PSendSysMessage("QP.4 requested quest {} in bot log: {}", inspectQuest, InLog(bot, inspectQuest));
 
-            for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
-            {
-                uint32 id = bot->GetQuestSlotQuestId(slot);
-                Quest const* quest = id ? sObjectMgr->GetQuestTemplate(id) : nullptr;
-                bool inspectObjective = inspecting && id == inspectQuest;
-                bool creature = SingleCreature(quest);
-                uint8 itemSlot = SingleItemSlot(quest);
-                bool item = itemSlot != QUEST_ITEM_OBJECTIVES_COUNT;
-                if (inspectObjective)
-                    trace->PSendSysMessage("QP.4 quest {} basic candidate: creature={} item={}", id, creature, item);
-                if (!creature && !item)
-                    continue;
-
-                QuestStatus status = bot->GetQuestStatus(id);
-                if (inspectObjective)
-                    trace->PSendSysMessage("QP.4 quest {}: status={} kill={} cast={} explore={} player-kills={} rep1={} rep2={} money={}",
-                        id, unsigned(status), quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_KILL),
-                        quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_CAST),
-                        quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT),
-                        quest->GetPlayersSlain(), quest->GetRepObjectiveFaction(), quest->GetRepObjectiveFaction2(),
-                        quest->GetRewOrReqMoney());
-                if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE)
-                    continue;
-
-                // Retain the accepted QP.3 creature predicate. Item collection
-                // does not depend on KILL/CAST; use its actual objective shape.
-                // Non-counted additional objectives are still outside QP.4.
-                if ((creature && !quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_KILL)) ||
-                    quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) ||
-                    quest->GetPlayersSlain() || quest->GetRepObjectiveFaction() ||
-                    quest->GetRepObjectiveFaction2() || quest->GetRewOrReqMoney() < 0)
-                    continue;
-
-                uint32 entity, required, done;
-                ObjectiveType type;
-                if (item)
-                {
-                    // This is the core's stored quest-item progress, NOT an
-                    // inventory estimate. Use const lookup: never operator[].
-                    auto const& statuses = bot->getQuestStatusMap();
-                    auto progress = statuses.find(id);
-                    if (progress == statuses.end())
-                    {
-                        if (inspectObjective)
-                            trace->SendSysMessage("QP.4 missing quest status row for item objective.");
-                        continue;
-                    }
-                    entity = quest->RequiredItemId[itemSlot];
-                    required = quest->RequiredItemCount[itemSlot];
-                    done = progress->second.ItemCount[itemSlot];
-                    type = ObjectiveType::Item;
-                }
-                else
-                {
-                    entity = static_cast<uint32>(quest->RequiredNpcOrGo[0]);
-                    required = quest->RequiredNpcOrGoCount[0];
-                    done = bot->GetQuestSlotCounter(slot, 0);
-                    type = ObjectiveType::Monster;
-                }
-                if (inspectObjective)
-                    trace->PSendSysMessage("QP.4 quest {} objective: {} {} slot={} actual={}/{}",
-                        id, item ? "item" : "creature", entity, item ? uint32(itemSlot) : 0u, done, required);
-                // Never invent a count or queue an unsupported wire value.
-                if (done > required || required > 65535 || id > 2147483646u || entity > 2147483646u)
-                    continue;
-                desired.emplace(Sync::Key{member.guid, id}, AWQuestie::Objective{entity, done, required, type});
-            }
+            state.push_back(CollectCharacter(bot));
         }
+        return state;
+    }
+
+    // Existing compatibility projection remains the sole publication path.
+    // Inspection reports the same eligibility, progress, and rejection details
+    // from the collected value state, not a second read of live quest data.
+    Sync::Objectives Collect(Player* receiver, ChatHandler* trace = nullptr,
+        ObjectGuid inspectBot = {}, uint32 inspectQuest = 0)
+    {
+        Sync::Objectives desired;
+        for (auto const& character : CollectPartyState(receiver, trace, inspectBot, inspectQuest))
+            for (auto const& quest : character.quests)
+            {
+                auto projected = AWQuestie::ProjectLegacy(quest);
+                bool inspect = trace && character.guid == inspectBot && quest.id == inspectQuest;
+                if (inspect)
+                {
+                    trace->PSendSysMessage("QP.4 quest {} basic candidate: creature={} item={}",
+                        quest.id, projected.creature, projected.item);
+                    if (projected.creature || projected.item)
+                        trace->PSendSysMessage("QP.4 quest {}: lifecycle={} kill={} cast={} explore={} player-kills={} rep1={} rep2={} money={}",
+                            quest.id, AWQuestie::LifecycleName(quest.lifecycle), quest.kill, quest.cast, quest.explorationOrEvent,
+                            quest.playersSlainRequired, quest.reputationFaction1, quest.reputationFaction2,
+                            quest.rewardOrRequiredMoney);
+                    if (projected.missingItemProgress)
+                        trace->SendSysMessage("QP.4 missing quest status row for item objective.");
+                    if (projected.selected)
+                    {
+                        auto const& slot = *projected.selected;
+                        trace->PSendSysMessage("QP.4 quest {} objective: {} {} slot={} actual={}/{}",
+                            quest.id, projected.item ? "item" : "creature", slot.target, uint32(slot.slot),
+                            *slot.done, slot.required);
+                    }
+                }
+                if (projected.objective)
+                    desired.emplace(Sync::Key{character.guid, quest.id}, *projected.objective);
+            }
         return desired;
     }
 #endif
@@ -347,6 +360,8 @@ namespace
             LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}, Playerbots API {}",
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
                 AutoEnabled() ? "enabled" : "disabled", AWQP_HAS_PLAYERBOTS ? "available" : "unavailable");
+            LOG_INFO("module", "AWQuestieForAll QFA.1 v1.0 {} - common quest-state collector, QP.4 compatibility projection",
+                reload ? "reloaded" : "initialised");
             if (AutoConfigured() && !AWQP_HAS_PLAYERBOTS)
                 LOG_ERROR("module", "AWQuestieForAll AutoSync unavailable: PlayerbotMgr.h not found at build time");
         }

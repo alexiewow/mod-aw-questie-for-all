@@ -264,3 +264,57 @@ self-whisper response, throttle, native packet selection, queue bounds,
 world-poll observations, reload/disable and no quest state mutation.
 A native AzerothCore build and the two in-game acceptance tests above
 remain required.
+
+## QFA.1 common quest-state collector (no behaviour expansion)
+
+QFA.1 separates core data acquisition from the existing QP.4 wire
+compatibility policy. The common value model records occupied quest-log
+slots, lifecycle, template availability, original counted NPC/gameobject
+and item slots (including malformed slots), actual counters and markers
+for auxiliary requirements. Unknown item progress is distinct from zero;
+raw counters are not clamped. NPC/gameobject IDs retain their signed core
+representation, and slot numbers are not Questie objective indices.
+Exploration/event, reputation, PvP and money progress is not yet collected
+as counted objectives; their presence is retained for compatibility checks.
+
+The existing party scope and manager-owned bot selection are unchanged.
+The state is transient, read on the same world poll, retains no live
+pointers, and is not a second publication cache. `ProjectLegacy` remains
+the sole automatic publication policy. In particular, mixed/multiple
+objectives, human quest sources and party-only *human* quests are not
+newly advertised, and no AW protocol quest-state message or share/abandon
+functionality is introduced. QFA.0's probes are unchanged. Manual QP.2
+commands retain their existing predicate; the QP.4 inspection uses the
+new state/projection, with a named lifecycle rather than numeric status.
+
+The startup log now includes:
+```text
+AWQuestieForAll QFA.1 v1.0 initialised - common quest-state collector, QP.4 compatibility projection
+```
+
+Run all three offline test scripts as before. The adapter test additionally
+checks the common model (raw mixed and multiple slots, zero vs unknown,
+missing templates, lifecycle, scope, no mutation) and compares its legacy
+projection with the pre-QFA.1 rules across 30,000 deterministic generated
+quest shapes, statuses and counter values. This is not a native build or
+performance benchmark. No configuration changes or upstream patches are
+required.
+
+For native Bloodworks acceptance:
+
+1. Confirm the QP.4, QFA.0 (if enabled) and QFA.1 startup entries.
+2. Repeat a known simple counted kill quest and item quest, including
+   independent bot progress, completion, and tooltip removal after a
+   turn-in/abandon. Check the scoped `.awqp inspect QUEST_ID` on a
+   selected managed bot; lifecycle should be named in the trace.
+3. Confirm both humans in an ordinary party still receive the eligible
+   bot data, and departure/rejoin produces removal/restoration. Verify
+   that a human quest source is not newly advertised by this module.
+4. Test a mixed or multi-objective quest on a bot. It should remain
+   unpublished in QFA.1; inspection may show no compatible candidate.
+5. With DevelopmentProbe enabled, repeat the QFA.0 AWQ self-whisper
+   PING/PONG. A genuine native quest share should still be observed and
+   must not be automatically accepted by this module.
+
+See `docs/AW-Questie-DI-Quest-Share-Policy.md` for the accepted future
+automatic acceptance policy, not implemented in this release.

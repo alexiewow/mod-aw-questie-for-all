@@ -16,3 +16,7 @@ build_run() {
 build_run
 printf '#include "AWQuestieTestPlayerbots.h"\n' > "$tmp/PlayerbotMgr.h"
 build_run
+# Compile the protocol-neutral collector and compatibility projection against
+# the same simulated core and Playerbots API.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/collector.cpp.in" -o "$tmp/collector"
+"$tmp/collector"

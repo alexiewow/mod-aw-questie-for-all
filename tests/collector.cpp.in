@@ -1,0 +1,240 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+#include <random>
+
+#if !AWQP_HAS_PLAYERBOTS
+#error This test expects the simulated Playerbots manager API.
+#endif
+
+// Independent reference of the QFA.0/QP.4 collector's old compatibility
+// predicates, including its treatment of orphan counts and nonzero item slots.
+// Do not update this reference when adding later projection capabilities.
+static std::optional<AWQuestie::Objective> LegacyReference(Player* bot, uint16 slot)
+{
+    uint32 id = bot->GetQuestSlotQuestId(slot);
+    Quest const* q = id ? sObjectMgr->GetQuestTemplate(id) : nullptr;
+    if (!q)
+        return {};
+    bool creature = q->RequiredNpcOrGo[0] > 0 && q->RequiredNpcOrGoCount[0];
+    for (uint8 i = 1; i < QUEST_OBJECTIVES_COUNT; ++i)
+        if (q->RequiredNpcOrGo[i])
+            creature = false;
+    for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+        if (q->RequiredItemId[i])
+            creature = false;
+
+    uint8 itemSlot = QUEST_ITEM_OBJECTIVES_COUNT;
+    bool validItem = true;
+    for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        if (q->RequiredNpcOrGo[i] || q->RequiredNpcOrGoCount[i])
+            validItem = false;
+    for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+    {
+        if (!q->RequiredItemId[i] && !q->RequiredItemCount[i])
+            continue;
+        if (itemSlot != QUEST_ITEM_OBJECTIVES_COUNT || !q->RequiredItemId[i] || !q->RequiredItemCount[i])
+            validItem = false;
+        itemSlot = i;
+    }
+    bool item = validItem && itemSlot != QUEST_ITEM_OBJECTIVES_COUNT;
+    if (!creature && !item)
+        return {};
+    auto status = bot->GetQuestStatus(id);
+    if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE)
+        return {};
+    if ((creature && !q->HasSpecialFlag(QUEST_SPECIAL_FLAGS_KILL)) ||
+        q->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT) ||
+        q->GetPlayersSlain() || q->GetRepObjectiveFaction() || q->GetRepObjectiveFaction2() ||
+        q->GetRewOrReqMoney() < 0)
+        return {};
+
+    AWQuestie::Objective obj{};
+    if (item)
+    {
+        auto const& statuses = bot->getQuestStatusMap();
+        auto it = statuses.find(id);
+        if (it == statuses.end())
+            return {};
+        obj = {q->RequiredItemId[itemSlot], it->second.ItemCount[itemSlot],
+            q->RequiredItemCount[itemSlot], AWQuestie::ObjectiveType::Item};
+    }
+    else
+        obj = {static_cast<uint32>(q->RequiredNpcOrGo[0]), bot->GetQuestSlotCounter(slot, 0),
+            q->RequiredNpcOrGoCount[0], AWQuestie::ObjectiveType::Monster};
+    if (obj.done > obj.required || obj.required > 65535 || id > 2147483646u ||
+        obj.entity > 2147483646u)
+        return {};
+    return obj;
+}
+
+int main()
+{
+    using namespace AWQuestie;
+    WorldSession hs, bs, gs, us;
+    bs.headless = us.headless = true;
+    Player human(1,&hs), bot(2,&bs), guest(3,&gs), unmanaged(4,&us);
+    Group group;
+    group.members = {{1},{2},{3},{4}};
+    for (auto* p : {&human,&bot,&guest,&unmanaged})
+    {
+        p->group = &group;
+        ObjectAccessor::players.emplace(p->guid,p);
+    }
+    PlayerbotMgr owner;
+    owner.bots = {{2,&bot}};
+    botsMgr.managers = {{1,&owner}};
+
+    Quest mixed;
+    mixed.RequiredNpcOrGo = {6,-99,0,17};
+    mixed.RequiredNpcOrGoCount = {8,3,4,2};
+    mixed.RequiredItemId = {0,772,0,0,773,0};
+    mixed.RequiredItemCount = {0,8,0,0,10,0};
+    mixed.flags = QUEST_SPECIAL_FLAGS_KILL | QUEST_SPECIAL_FLAGS_CAST | QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT;
+    mixed.playersSlain = 4; mixed.rep1 = 72; mixed.rep2 = 76; mixed.money = -100;
+    objectMgr.quests.emplace(47,mixed);
+    bot.quests[7] = 47;
+    bot.status.emplace(47,QUEST_STATUS_FAILED);
+    bot.status.at(47).ItemCount[1] = 0;
+    bot.status.at(47).ItemCount[4] = 7;
+    bot.counts[7] = 9; // out-of-range actual count retained, not clamped
+    bot.extraCounts[7] = {0,2,1,2};
+    bot.quests[9] = 404; // occupied slot, unknown template/status
+
+    Quest missing;
+    missing.RequiredNpcOrGo = {}; missing.RequiredNpcOrGoCount = {};
+    missing.RequiredItemId[5] = 772; missing.RequiredItemCount[5] = 8;
+    objectMgr.quests.emplace(60,missing);
+    bot.quests[11] = 60; // no stored item progress
+    auto state = CollectCharacter(&bot);
+    assert(state.guid == 2 && state.quests.size() == 3);
+    auto const& m = state.quests[0];
+    assert(m.id == 47 && m.logSlot == 7 && m.templateKnown && m.lifecycle == QuestLifecycle::Failed);
+    assert(m.kill && m.cast && m.explorationOrEvent && m.playersSlainRequired == 4);
+    assert(m.reputationFaction1 == 72 && m.reputationFaction2 == 76 && m.rewardOrRequiredMoney == -100);
+    assert(m.counted.size() == 6);
+    assert((m.counted[0] == CountedSlot{SlotSource::NpcOrGameObject,0,6,8,9}));
+    assert((m.counted[1] == CountedSlot{SlotSource::NpcOrGameObject,1,-99,3,2}));
+    assert((m.counted[2] == CountedSlot{SlotSource::NpcOrGameObject,2,0,4,1}));
+    assert((m.counted[3] == CountedSlot{SlotSource::NpcOrGameObject,3,17,2,2}));
+    assert((m.counted[4] == CountedSlot{SlotSource::Item,1,772,8,0}));
+    assert((m.counted[5] == CountedSlot{SlotSource::Item,4,773,10,7}));
+    assert(state.quests[1].id == 404 && !state.quests[1].templateKnown &&
+        state.quests[1].lifecycle == QuestLifecycle::Unknown && state.quests[1].counted.empty());
+    assert(state.quests[2].counted.size() == 1 && !state.quests[2].counted[0].done);
+    assert(bot.status.size() == 1 && !bot.status.contains(60));
+    for (auto const& q : state.quests)
+        assert(!ProjectLegacy(q).objective);
+
+    // Source scope is unchanged for every human recipient, including guests;
+    // an eligible bot with no quests is represented, humans/random bots are not.
+    auto party = CollectPartyState(&guest);
+    assert(party.size() == 1 && party[0].guid == 2 && party[0].quests.size() == 3);
+    assert(Collect(&guest).empty());
+    bot.quests = {};
+    party = CollectPartyState(&human);
+    assert(party.size() == 1 && party[0].quests.empty());
+    group.raid = true; assert(CollectPartyState(&human).empty()); group.raid = false;
+    group.bg = true; assert(CollectPartyState(&human).empty()); group.bg = false;
+    group.bf = true; assert(CollectPartyState(&human).empty()); group.bf = false;
+    bs.loading = true; assert(CollectPartyState(&human).empty()); bs.loading = false;
+    bot.group = nullptr; assert(CollectPartyState(&human).empty()); bot.group = &group;
+
+    // A value snapshot does not track later changes to core-owned arrays/maps.
+    assert(state.quests[0].counted[5].done == 7);
+    bot.status.at(47).ItemCount[4] = 1;
+    assert(state.quests[0].counted[5].done == 7);
+
+    // Explicit boundaries: legacy publication accepts its maximum ID/count,
+    // refuses one beyond it and keeps a genuinely zero count distinct from
+    // an unknown count. The common state itself retains the raw values.
+    QuestState boundary{};
+    boundary.id = 2147483646u; boundary.templateKnown = true;
+    boundary.lifecycle = QuestLifecycle::Incomplete;
+    boundary.counted = {{SlotSource::Item,5,2147483646LL,65535,0}};
+    assert(ProjectLegacy(boundary).objective->done == 0);
+    boundary.counted[0].done = 65535;
+    assert(ProjectLegacy(boundary).objective->done == 65535);
+    boundary.counted[0].required = 65536;
+    assert(!ProjectLegacy(boundary).objective);
+    boundary.counted[0].required = 65535;
+    boundary.counted[0].target = 2147483647LL;
+    assert(!ProjectLegacy(boundary).objective);
+    boundary.counted[0].target = 2147483646LL;
+    boundary.id = 2147483647u;
+    assert(!ProjectLegacy(boundary).objective);
+    boundary.id = 2147483646u;
+    boundary.counted[0].done.reset();
+    assert(ProjectLegacy(boundary).missingItemProgress && !ProjectLegacy(boundary).objective);
+    assert(Lifecycle(QUEST_STATUS_REWARDED) == QuestLifecycle::Other);
+
+    // Deterministic differential test against the original QP.4 rules:
+    // single kill/item, multi/mixed/empty, malformed slots, all lifecycle
+    // states, disallowed auxiliary objectives and exact wire boundaries.
+    std::mt19937 rng(20261228);
+    constexpr uint32 cases = 30000;
+    uint32 accepted = 0, items = 0, creatures = 0;
+    for (uint32 n = 0; n < cases; ++n)
+    {
+        auto pick = [&](uint32 limit) { return static_cast<uint32>(rng() % limit); };
+        Quest q;
+        q.RequiredNpcOrGo = {}; q.RequiredNpcOrGoCount = {};
+        q.RequiredItemId = {}; q.RequiredItemCount = {};
+        uint32 id = pick(16) == 0 ? 2147483647u : 100u;
+        auto logSlot = static_cast<uint16>(pick(MAX_QUEST_LOG_SIZE));
+        bot.quests = {}; bot.quests[logSlot] = id;
+        bot.status.clear();
+        auto status = static_cast<QuestStatus>(pick(5));
+        if (status != QUEST_STATUS_NONE)
+            bot.status.emplace(id,status);
+        if (pick(4) == 0)
+            q.flags = pick(8);
+        else
+            q.flags = QUEST_SPECIAL_FLAGS_KILL;
+        auto shape = pick(8);
+        auto itemSlot = pick(QUEST_ITEM_OBJECTIVES_COUNT);
+        if (shape == 0 || shape == 1 || shape == 2 || shape == 3)
+        {
+            q.RequiredNpcOrGo[0] = shape == 3 ? -6 : (pick(32) == 0 ? 2147483647 : 6);
+            q.RequiredNpcOrGoCount[0] = pick(16) == 0 ? 65536 : 8;
+            if (shape == 1) // legacy creature predicate ignores orphan counts
+                q.RequiredNpcOrGoCount[1] = 4;
+            if (shape == 2)
+                q.RequiredNpcOrGo[2] = 11;
+        }
+        if (shape == 4 || shape == 5 || shape == 2)
+        {
+            q.RequiredItemId[itemSlot] = pick(32) == 0 ? 2147483647u : 772u;
+            q.RequiredItemCount[itemSlot] = pick(16) == 0 ? 65536 : 8;
+            if (shape == 5)
+                q.RequiredItemCount[(itemSlot+1)%QUEST_ITEM_OBJECTIVES_COUNT] = 4;
+        }
+        if (shape == 6)
+            q.RequiredItemCount[0] = 3;
+        if (pick(32) == 0) q.playersSlain = 2;
+        if (pick(32) == 0) q.rep1 = 72;
+        if (pick(32) == 0) q.rep2 = 76;
+        if (pick(32) == 0) q.money = -1;
+        bot.counts[logSlot] = static_cast<uint16>(pick(12));
+        if (auto it = bot.status.find(id); it != bot.status.end())
+            it->second.ItemCount[itemSlot] = static_cast<uint16>(pick(12));
+        objectMgr.quests.insert_or_assign(id,q);
+        if (pick(64) == 0) objectMgr.quests.erase(id);
+
+        auto old = LegacyReference(&bot,logSlot);
+        auto current = CollectCharacter(&bot);
+        assert(current.quests.size() == 1);
+        auto projected = ProjectLegacy(current.quests[0]).objective;
+        assert(old == projected);
+        if (projected)
+        {
+            ++accepted;
+            if (projected->type == ObjectiveType::Item) ++items;
+            else ++creatures;
+        }
+    }
+    assert(accepted && items && creatures && accepted < cases);
+    std::cout << "QFA.1 common state: raw slots, mixed/multiple, unknown/zero, failed lifecycle, immutable values, scope and non-mutation passed\n";
+    std::cout << "QFA.1 legacy differential: " << cases << " cases matched (" << creatures
+        << " creature, " << items << " item, " << cases-accepted << " rejected)\n";
+}
