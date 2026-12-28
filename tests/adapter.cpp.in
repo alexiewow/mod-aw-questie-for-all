@@ -1,4 +1,4 @@
-#include "../src/QuestiePlayerbots.cpp"
+#include "../src/QuestieForAll.cpp"
 #include <cassert>
 #include <iostream>
 
@@ -48,7 +48,7 @@ int main()
     manager.bots = {{3,&alt},{4,&cls}};
     botsMgr.managers = {{1,&manager}};
 #endif
-    AWQuestiePlayerbotsWorld bridge;
+    AWQuestieForAllWorld bridge;
     bridge.OnAfterConfigLoad(false);
     auto tick = [&] { bridge.OnUpdate(1000); };
     tick();

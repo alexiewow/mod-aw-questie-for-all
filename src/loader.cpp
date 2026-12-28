@@ -1,6 +1,6 @@
-void AddAWQuestiePlayerbotsScripts();
+void AddAWQuestieForAllScripts();
 
-void Addmod_aw_questie_playerbotsScripts()
+void Addmod_aw_questie_for_allScripts()
 {
-    AddAWQuestiePlayerbotsScripts();
+    AddAWQuestieForAllScripts();
 }

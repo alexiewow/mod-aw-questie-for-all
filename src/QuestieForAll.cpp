@@ -40,12 +40,12 @@ namespace
 
     bool Enabled()
     {
-        return sConfigMgr->GetOption<bool>("AWQuestiePlayerbots.Enabled", false);
+        return sConfigMgr->GetOption<bool>("AWQuestieForAll.Enabled", false);
     }
 
     bool AutoConfigured()
     {
-        return Enabled() && sConfigMgr->GetOption<bool>("AWQuestiePlayerbots.AutoSync", false);
+        return Enabled() && sConfigMgr->GetOption<bool>("AWQuestieForAll.AutoSync", false);
     }
 
     bool AutoEnabled()
@@ -337,18 +337,18 @@ namespace
         }
     }
 
-    class AWQuestiePlayerbotsWorld final : public WorldScript
+    class AWQuestieForAllWorld final : public WorldScript
     {
     public:
-        AWQuestiePlayerbotsWorld() : WorldScript("AWQuestiePlayerbotsWorld") { }
+        AWQuestieForAllWorld() : WorldScript("AWQuestieForAllWorld") { }
 
         void OnAfterConfigLoad(bool reload) override
         {
-            LOG_INFO("module", "AWQuestiePlayerbots QP.4 v1.0 {} - diagnostics {}, automatic sync {}, Playerbots API {}",
+            LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}, Playerbots API {}",
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
                 AutoEnabled() ? "enabled" : "disabled", AWQP_HAS_PLAYERBOTS ? "available" : "unavailable");
             if (AutoConfigured() && !AWQP_HAS_PLAYERBOTS)
-                LOG_ERROR("module", "AWQuestiePlayerbots AutoSync unavailable: PlayerbotMgr.h not found at build time");
+                LOG_ERROR("module", "AWQuestieForAll AutoSync unavailable: PlayerbotMgr.h not found at build time");
         }
 
         void OnUpdate(uint32 diff) override
@@ -469,7 +469,7 @@ namespace
                 return nullptr;
             if (!Enabled() || !sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL))
             {
-                handler->SendSysMessage("QP.2 requires AWQuestiePlayerbots and addon messages enabled.");
+                handler->SendSysMessage("QP.2 requires AWQuestieForAll and addon messages enabled.");
                 return nullptr;
             }
             Player* player = session->GetPlayer();
@@ -521,7 +521,7 @@ namespace
         {
             if (AutoEnabled())
             {
-                handler->SendSysMessage("Turn AWQuestiePlayerbots.AutoSync off before sending synthetic QP.2 packets.");
+                handler->SendSysMessage("Turn AWQuestieForAll.AutoSync off before sending synthetic QP.2 packets.");
                 return true;
             }
             Player* bot = Target(handler);
@@ -571,8 +571,8 @@ namespace
     };
 }
 
-void AddAWQuestiePlayerbotsScripts()
+void AddAWQuestieForAllScripts()
 {
-    new AWQuestiePlayerbotsWorld();
+    new AWQuestieForAllWorld();
     new AWQuestieCommands();
 }

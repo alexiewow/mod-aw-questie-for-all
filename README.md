@@ -8,15 +8,15 @@ issue SQL or require a client addon modification.
 
 ## Build and configuration
 
-Keep the directory name `mod-aw-questie-playerbots` under the core's
+Keep the directory name `mod-aw-questie-for-all` under the core's
 `modules` directory. Use the static `--mod-set=all` Bloodworks development
 build with Playerbots. Install and conform before starting the new
-worldserver. The defaults in `conf/aw_questie_playerbots.conf.dist` are both
+worldserver. The defaults in `conf/aw_questie_for_all.conf.dist` are both
 off:
 
 ```ini
-AWQuestiePlayerbots.Enabled = 0
-AWQuestiePlayerbots.AutoSync = 0
+AWQuestieForAll.Enabled = 0
+AWQuestieForAll.AutoSync = 0
 ```
 
 Enable both on Bloodworks only. For manual diagnostics, enable only the

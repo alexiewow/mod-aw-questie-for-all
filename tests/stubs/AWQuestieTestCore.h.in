@@ -134,7 +134,7 @@ struct Config
     bool enabled = true, automatic = true;
     template<class T> T GetOption(char const* key, T) const
     {
-        return std::string_view(key) == "AWQuestiePlayerbots.Enabled" ? enabled : automatic;
+        return std::string_view(key) == "AWQuestieForAll.Enabled" ? enabled : automatic;
     }
 };
 inline Config config;

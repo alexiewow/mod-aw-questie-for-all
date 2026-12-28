@@ -3,9 +3,9 @@
 # AlexieWoW Questie and Playerbots integration
 # Master switch for manual GM diagnostics and automatic sync.
 # Default 0. Set to 1 on the development realm for acceptance testing.
-AWQuestiePlayerbots.Enabled = 0
+AWQuestieForAll.Enabled = 0
 
 # QP.4 automatic read-only creature and item quest progress for player-added bots in ordinary
 # parties. Requires Enabled = 1, the addon channel, and Playerbots support.
 # Leave off for manual QP.2 diagnostics.
-AWQuestiePlayerbots.AutoSync = 0
+AWQuestieForAll.AutoSync = 0
