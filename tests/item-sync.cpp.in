@@ -1,0 +1,72 @@
+// QP.4: one typed objective per quest, using the production encoder/cache.
+// Output the actual messages for receiving in the provided Questie addon.
+#include "AWQuestieSync.h"
+#include <cassert>
+#include <iostream>
+#include <tuple>
+#include <vector>
+
+using namespace AWQuestie;
+using Sync = SyncState<unsigned>;
+using Event = std::tuple<Message, Sync::Key, Objective>;
+
+int main()
+{
+    constexpr Sync::Key altKill{1,7}, altItem{1,33}, clsItem{2,33};
+    constexpr Objective kill{6,5,8}, first{50432,2,8,ObjectiveType::Item},
+        second{50432,5,8,ObjectiveType::Item}, loot{50432,4,8,ObjectiveType::Item},
+        loss{50432,3,8,ObjectiveType::Item}, full{50432,8,8,ObjectiveType::Item},
+        zero{50432,0,8,ObjectiveType::Item}, sameIdMonster{50432,1,8,ObjectiveType::Monster};
+    Sync state;
+    Sync::Objectives desired;
+    std::vector<Event> events;
+    unsigned checks = 0;
+    auto emit = [&](Message kind, Sync::Key const& key, Objective const& objective)
+    {
+        auto wire = Wire::Encode(kind,key.second,objective.entity,objective.done,objective.required,objective.type);
+        assert(wire.starts_with("questie\t") && wire.size() <= 255);
+        events.emplace_back(kind,key,objective);
+        std::cout << (key.first==1?"Alt":"Class") << ' ' << static_cast<unsigned>(kind) << ' '
+                  << key.second << ' ' << objective.entity << ' ' << objective.done << ' '
+                  << objective.required << ' ' << static_cast<char>(objective.type) << ' ' << wire << '\n';
+        return true;
+    };
+    auto step = [&](std::vector<Event> const& expected, bool refresh=false)
+    {
+        state.Reconcile(desired,refresh,emit);
+        assert(events == expected);
+        events.clear();
+        ++checks;
+    };
+    // Unsupported types and malformed counts remain rejected.
+    assert(Wire::Encode(Message::Snapshot,33,50432,2,8,static_cast<ObjectiveType>('o')).empty());
+    assert(Wire::Encode(Message::Update,33,50432,9,8,ObjectiveType::Item).empty());
+    assert(Wire::Encode(Message::Snapshot,33,0,0,8,ObjectiveType::Item).empty());
+    desired = {{altKill,kill},{altItem,first},{clsItem,second}};
+    step({{Message::Snapshot,altKill,kill},{Message::Snapshot,altItem,first},{Message::Snapshot,clsItem,second}});
+    step({});
+    desired[altItem] = loot;
+    desired[clsItem] = loss;
+    step({{Message::Update,altItem,loot},{Message::Update,clsItem,loss}});
+    desired[altItem] = full;
+    step({{Message::Update,altItem,full}});
+    step({{Message::Snapshot,altKill,kill},{Message::Snapshot,altItem,full},{Message::Snapshot,clsItem,loss}},true);
+    desired.erase(altItem);
+    step({{Message::Remove,altItem,full}});
+    desired[altItem] = zero;
+    step({{Message::Snapshot,altItem,zero}});
+    // The objective's numeric ID alone is not its identity: a creature and
+    // an item with that ID must not share or leave stale tooltip registrations.
+    desired[altItem] = sameIdMonster;
+    step({{Message::Remove,altItem,zero},{Message::Snapshot,altItem,sameIdMonster}});
+    desired[altItem] = first;
+    step({{Message::Remove,altItem,sameIdMonster},{Message::Snapshot,altItem,first}});
+    desired.erase(altKill);
+    desired.erase(altItem);
+    step({{Message::Remove,altKill,kill},{Message::Remove,altItem,first}});
+    desired.clear();
+    step({{Message::Remove,clsItem,loss}});
+    step({});
+    assert(state.Empty());
+    std::cerr << "QP.4 typed-objective reconciliation scenarios passed: " << checks << '\n';
+}

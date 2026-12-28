@@ -1,0 +1,22 @@
+#pragma once
+#include "AWQuestieTestCore.h"
+struct PlayerbotMgr
+{
+    std::map<ObjectGuid,Player*> bots;
+    Player* GetPlayerBot(ObjectGuid guid) const
+    {
+        auto it=bots.find(guid);
+        return it==bots.end() ? nullptr : it->second;
+    }
+};
+struct PlayerbotsMgr
+{
+    std::map<ObjectGuid,PlayerbotMgr*> managers;
+    PlayerbotMgr* GetPlayerbotMgr(Player* p)
+    {
+        auto it=managers.find(p->GetGUID());
+        return it==managers.end() ? nullptr : it->second;
+    }
+};
+inline PlayerbotsMgr botsMgr;
+#define sPlayerbotsMgr botsMgr

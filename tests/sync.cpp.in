@@ -1,0 +1,127 @@
+// Exercise the production reconciliation code, independent of the core.
+// Output the queued packets from one recipient for the real Lua receiver test.
+#include "AWQuestieSync.h"
+#include <cassert>
+#include <iostream>
+#include <tuple>
+#include <vector>
+
+using namespace AWQuestie;
+using Sync = SyncState<unsigned>;
+using Event = std::tuple<Message, Sync::Key, Objective>;
+constexpr Sync::Key alt{1, 7};
+constexpr Sync::Key cls{2, 7};
+constexpr Sync::Key other{1, 8};
+constexpr Objective zero{6, 0, 8};
+constexpr Objective one{6, 1, 8};
+constexpr Objective two{6, 2, 8};
+constexpr Objective full{6, 8, 8};
+constexpr Objective second{9, 3, 5};
+constexpr Objective replacement{10, 1, 2};
+
+int main()
+{
+    Sync state, anotherRecipient;
+    Sync::Objectives desired;
+    std::vector<Event> events;
+    unsigned checks = 0;
+    auto expect = [&](std::vector<Event> const& expected)
+    {
+        assert(events == expected);
+        events.clear();
+        ++checks;
+    };
+    auto send = [&](Message kind, Sync::Key const& key, Objective const& objective)
+    {
+        std::string wire = Wire::Encode(kind, key.second, objective.entity, objective.done, objective.required);
+        assert(!wire.empty());
+        events.emplace_back(kind, key, objective);
+        // Only the first recipient's messages are written by this callback.
+        std::cout << (key.first == 1 ? "Alt" : "Class") << ' '
+                  << static_cast<unsigned>(kind) << ' ' << key.second << ' '
+                  << objective.entity << ' ' << objective.done << ' '
+                  << objective.required << ' ' << wire << '\n';
+        return true;
+    };
+    auto reconcile = [&](bool refresh = false) { state.Reconcile(desired, refresh, send); };
+    reconcile();
+    expect({});
+    desired = {{alt, zero}, {cls, two}, {other, second}};
+    reconcile();
+    expect({{Message::Snapshot, alt, zero}, {Message::Snapshot, other, second}, {Message::Snapshot, cls, two}});
+    reconcile();
+    expect({});
+    desired[alt] = one;
+    reconcile();
+    expect({{Message::Update, alt, one}});
+    reconcile();
+    expect({});
+    desired[alt] = full;
+    reconcile();
+    expect({{Message::Update, alt, full}});
+    // Resync after client reload or missed initial packets.
+    reconcile(true);
+    expect({{Message::Snapshot, alt, full}, {Message::Snapshot, other, second}, {Message::Snapshot, cls, two}});
+    // Another recipient must get its own initial state, even with the same party.
+    std::vector<Event> secondRecipientEvents;
+    anotherRecipient.Reconcile(desired, false, [&](Message m, Sync::Key const& k, Objective const& o)
+    {
+        secondRecipientEvents.emplace_back(m, k, o);
+        return true;
+    });
+    assert((secondRecipientEvents == std::vector<Event>{{Message::Snapshot, alt, full},
+        {Message::Snapshot, other, second}, {Message::Snapshot, cls, two}}));
+    ++checks;
+    // Turn-in / abandonment. Remove only the quest that disappeared.
+    desired.erase(alt);
+    reconcile();
+    expect({{Message::Remove, alt, full}});
+    // Reaccept; counts may decrease, including reset to zero.
+    desired[alt] = zero;
+    reconcile();
+    expect({{Message::Snapshot, alt, zero}});
+    desired[cls] = zero;
+    reconcile();
+    expect({{Message::Update, cls, zero}});
+    // A different NPC requires removing the old tooltip mapping first.
+    desired[other] = replacement;
+    reconcile();
+    expect({{Message::Remove, other, second}, {Message::Snapshot, other, replacement}});
+    // Bot leaves party / logs out / becomes ineligible: its entire log vanishes.
+    desired.erase(alt);
+    desired.erase(other);
+    reconcile();
+    expect({{Message::Remove, alt, zero}, {Message::Remove, other, replacement}});
+    reconcile();
+    expect({});
+    // Disable automatic sync or leave party: remaining entries are removed.
+    desired.clear();
+    reconcile();
+    expect({{Message::Remove, cls, zero}});
+    assert(state.Empty() && !anotherRecipient.Empty());
+    ++checks;
+    reconcile();
+    expect({});
+    // Failed queue does not establish a publication or lose pending cleanup.
+    Sync failed;
+    Sync::Objectives pending{{alt, one}};
+    unsigned attempts = 0;
+    auto fail = [&](Message, Sync::Key const&, Objective const&) { ++attempts; return false; };
+    failed.Reconcile(pending, false, fail);
+    assert(failed.Empty() && attempts == 1);
+    ++checks;
+    failed.Reconcile(pending, false, [](Message, Sync::Key const&, Objective const&) { return true; });
+    assert(!failed.Empty());
+    ++checks;
+    pending[alt] = replacement;
+    failed.Reconcile(pending, false, fail);
+    assert(!failed.Empty() && attempts == 2); // replacement suppressed until removal queues
+    ++checks;
+    failed.Reconcile({}, false, fail);
+    assert(!failed.Empty() && attempts == 3);
+    ++checks;
+    failed.Reconcile({}, false, [](Message, Sync::Key const&, Objective const&) { return true; });
+    assert(failed.Empty());
+    ++checks;
+    std::cerr << "Sync reconciliation scenarios passed: " << checks << '\n';
+}

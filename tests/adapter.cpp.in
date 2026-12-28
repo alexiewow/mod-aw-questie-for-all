@@ -1,0 +1,243 @@
+#include "../src/QuestiePlayerbots.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    WorldSession hs, hs2, as, cs, rs, os;
+    as.headless = cs.headless = rs.headless = true;
+    Player human(1, &hs), guest(2, &hs2), alt(3, &as), cls(4, &cs), random(5, &rs), outsider(6, &os);
+    Group group;
+    group.members = {{1},{2},{3},{4},{5}};
+    for (Player* p : {&human,&guest,&alt,&cls,&random})
+    {
+        p->group = &group;
+        ObjectAccessor::players.emplace(p->guid,p);
+    }
+    ObjectAccessor::players.emplace(6,&outsider);
+    sessionMgr.sessions = {{1,&hs},{2,&hs2},{6,&os}};
+    // Live Bloodworks quest 7 (Kobold Camp Cleanup) has BOTH flags and
+    // five actual kills. Core kill credit deliberately allows this combination.
+    Quest killQuest;
+    killQuest.flags = QUEST_SPECIAL_FLAGS_KILL | QUEST_SPECIAL_FLAGS_CAST;
+    killQuest.money = 25;
+    objectMgr.quests.emplace(7,killQuest);
+    Quest itemQuest;
+    itemQuest.RequiredItemId[0]=123;
+    itemQuest.RequiredItemCount[0]=5; // mixed with default NPC, intentionally excluded
+    objectMgr.quests.emplace(8,itemQuest);
+    Quest castOnly;
+    castOnly.flags = QUEST_SPECIAL_FLAGS_CAST;
+    objectMgr.quests.emplace(9,castOnly);
+    Quest exploreQuest;
+    exploreQuest.flags = QUEST_SPECIAL_FLAGS_KILL | QUEST_SPECIAL_FLAGS_CAST | QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT;
+    objectMgr.quests.emplace(10,exploreQuest);
+    for (Player* bot : {&alt,&cls,&random})
+    {
+        bot->quests[0]=7;
+        bot->quests[1]=8;
+        bot->quests[2]=9;
+        bot->quests[3]=10;
+        bot->status = {{7,QUEST_STATUS_INCOMPLETE},{8,QUEST_STATUS_INCOMPLETE},
+            {9,QUEST_STATUS_INCOMPLETE},{10,QUEST_STATUS_INCOMPLETE}};
+    }
+    alt.counts[0]=5;
+    cls.counts[0]=3;
+#if AWQP_HAS_PLAYERBOTS
+    PlayerbotMgr manager;
+    manager.bots = {{3,&alt},{4,&cls}};
+    botsMgr.managers = {{1,&manager}};
+#endif
+    AWQuestiePlayerbotsWorld bridge;
+    bridge.OnAfterConfigLoad(false);
+    auto tick = [&] { bridge.OnUpdate(1000); };
+    tick();
+#if AWQP_HAS_PLAYERBOTS
+    auto check = [&](WorldSession& s, unsigned i, Message kind, ObjectGuid bot, uint32 n)
+    {
+        auto const& packet=s.packets.at(i);
+        assert(packet.from==bot && packet.to==s.player->guid);
+        assert(packet.type==(kind==Message::Update?CHAT_MSG_PARTY:CHAT_MSG_WHISPER));
+        assert(packet.wire==AWQuestie::Wire::Encode(kind,7,6,n,8));
+    };
+    auto size = [&](unsigned n)
+    {
+        assert(hs.packets.size()==n && hs2.packets.size()==n);
+        assert(as.packets.empty() && cs.packets.empty() && rs.packets.empty() && os.packets.empty());
+    };
+    size(2);
+    for (auto* s : {&hs,&hs2})
+    {
+        check(*s,0,Message::Snapshot,3,5);
+        check(*s,1,Message::Snapshot,4,3);
+    }
+    tick();
+    size(2);
+    alt.counts[0]=8;
+    alt.status[7]=QUEST_STATUS_COMPLETE;
+    tick();
+    size(3);
+    for (auto* s : {&hs,&hs2}) check(*s,2,Message::Update,3,8);
+    // Bot logs out, disappears from the accessor; no Player* needed to remove it.
+    ObjectAccessor::players.erase(3);
+    manager.bots.erase(3);
+    tick();
+    size(4);
+    for (auto* s : {&hs,&hs2}) check(*s,3,Message::Remove,3,0);
+    // Rejoin and restore real progress.
+    ObjectAccessor::players.emplace(3,&alt);
+    manager.bots.emplace(3,&alt);
+    tick();
+    size(5);
+    for (auto* s : {&hs,&hs2}) check(*s,4,Message::Snapshot,3,8);
+    // Turn-in while the bot stays in the group.
+    alt.quests[0]=0;
+    tick();
+    size(6);
+    for (auto* s : {&hs,&hs2}) check(*s,5,Message::Remove,3,0);
+    // Raid conversion clears previous advertisements; return to party restores.
+    group.raid=true;
+    tick();
+    size(7);
+    for (auto* s : {&hs,&hs2}) check(*s,6,Message::Remove,4,0);
+    group.raid=false;
+    tick();
+    size(8);
+    // A client may reload without server login. A periodic refresh repairs this.
+    for (unsigned i=0;i<29;++i) tick();
+    size(9);
+    for (auto* s : {&hs,&hs2}) check(*s,8,Message::Snapshot,4,3);
+    // No addon traffic while the core addon channel is disabled.
+    world.addon=false;
+    config.automatic=false;
+    tick();
+    size(9);
+    world.addon=true;
+    tick();
+    size(10);
+    for (auto* s : {&hs,&hs2}) check(*s,9,Message::Remove,4,0);
+    tick();
+    size(10);
+    assert(cls.counts[0]==3 && alt.counts[0]==8);
+    // Inspect an eligible actual objective, but do not mutate the cache or
+    // send probes to any other party member. An autonomous bot is ineligible.
+    config.automatic=true;
+    tick();
+    size(11);
+    RequestInspect(1,4,7);
+    tick();
+    assert(hs.packets.size()==12 && hs2.packets.size()==11);
+    check(hs,11,Message::Snapshot,4,3);
+    RequestInspect(1,5,7);
+    tick();
+    assert(hs.packets.size()==12 && hs2.packets.size()==11);
+    assert(cls.counts[0]==3 && alt.counts[0]==8);
+    std::cout<<"QP.3 simulated world adapter: KILL+CAST accepted, CAST-only and exploration rejected; party selection, delivery, removal, refresh and disable passed\n";
+    // QP.4: live quest 33, Diseased Wolf Pelt (50432), eight required.
+    // Keep the original creature quest active on the ClassBot simultaneously.
+    Quest pelts;
+    pelts.RequiredNpcOrGo = {};
+    pelts.RequiredNpcOrGoCount = {};
+    pelts.RequiredItemId[0] = 50432;
+    pelts.RequiredItemCount[0] = 8;
+    pelts.flags = 0; // collection is objective-driven, no kill flag needed
+    objectMgr.quests.emplace(33,pelts);
+    Quest shifted = pelts;
+    shifted.RequiredItemId = {};
+    shifted.RequiredItemCount = {};
+    shifted.RequiredItemId[2] = 50432;
+    shifted.RequiredItemCount[2] = 8;
+    objectMgr.quests.emplace(34,shifted);
+    Quest multi = pelts;
+    multi.RequiredItemId[1] = 123;
+    multi.RequiredItemCount[1] = 2;
+    objectMgr.quests.emplace(35,multi);
+    for (Player* bot : {&alt,&cls,&random})
+    {
+        bot->quests[4] = 33;
+        bot->status.emplace(33,QUEST_STATUS_INCOMPLETE);
+        bot->quests[5] = 35;
+        bot->status.emplace(35,QUEST_STATUS_INCOMPLETE);
+    }
+    alt.status.at(33).ItemCount[0] = 2;
+    cls.status.at(33).ItemCount[0] = 5;
+    // Only one nonzero item slot is supported, even if it is not slot zero.
+    alt.quests[6] = 34;
+    alt.status.emplace(34,QUEST_STATUS_INCOMPLETE);
+    alt.status.at(34).ItemCount[2] = 6;
+    // Core slot counters intentionally disagree: item progress must come from
+    // the quest status map, not the creature counter or an inventory guess.
+    alt.counts[4] = 7;
+    cls.counts[4] = 1;
+
+    hs.packets.clear();
+    hs2.packets.clear();
+    auto checkItem = [&](WorldSession& s, unsigned i, Message kind, ObjectGuid bot, uint32 quest, uint32 n)
+    {
+        auto const& packet = s.packets.at(i);
+        assert(packet.from == bot && packet.to == s.player->guid);
+        assert(packet.type == (kind == Message::Update ? CHAT_MSG_PARTY : CHAT_MSG_WHISPER));
+        assert(packet.wire == AWQuestie::Wire::Encode(kind,quest,50432,n,8,AWQuestie::ObjectiveType::Item));
+    };
+    tick();
+    size(3);
+    for (auto* s : {&hs,&hs2})
+    {
+        checkItem(*s,0,Message::Snapshot,3,33,2);
+        checkItem(*s,1,Message::Snapshot,3,34,6);
+        checkItem(*s,2,Message::Snapshot,4,33,5);
+    }
+    tick();
+    size(3);
+    // Loot, item loss, completion, and loss after completion.
+    alt.status.at(33).ItemCount[0] = 4;
+    cls.status.at(33).ItemCount[0] = 3;
+    tick();
+    size(5);
+    for (auto* s : {&hs,&hs2})
+    {
+        checkItem(*s,3,Message::Update,3,33,4);
+        checkItem(*s,4,Message::Update,4,33,3);
+    }
+    alt.status.at(33).Status = QUEST_STATUS_COMPLETE;
+    alt.status.at(33).ItemCount[0] = 8;
+    tick();
+    size(6);
+    for (auto* s : {&hs,&hs2}) checkItem(*s,5,Message::Update,3,33,8);
+    alt.status.at(33).Status = QUEST_STATUS_INCOMPLETE;
+    alt.status.at(33).ItemCount[0] = 7;
+    tick();
+    size(7);
+    for (auto* s : {&hs,&hs2}) checkItem(*s,6,Message::Update,3,33,7);
+    // Turn-in removes only the relevant quest. Bot departure clears only that
+    // bot's other active quest. The ClassBot and its creature quest remain.
+    alt.quests[4] = 0;
+    tick();
+    size(8);
+    for (auto* s : {&hs,&hs2}) checkItem(*s,7,Message::Remove,3,33,0);
+    alt.group = nullptr;
+    tick();
+    size(9);
+    for (auto* s : {&hs,&hs2}) checkItem(*s,8,Message::Remove,3,34,0);
+    alt.group = &group;
+    tick();
+    size(10);
+    for (auto* s : {&hs,&hs2}) checkItem(*s,9,Message::Snapshot,3,34,6);
+    // Actual-data inspect, scoped to the requesting GM only.
+    RequestInspect(1,4,33);
+    tick();
+    assert(hs.packets.size()==11 && hs2.packets.size()==10);
+    checkItem(hs,10,Message::Snapshot,4,33,3);
+    // Missing status rows must not be synthesized or inserted.
+    alt.status.erase(34);
+    auto before = alt.status.size();
+    tick();
+    assert(hs.packets.size()==12 && hs2.packets.size()==11);
+    assert(alt.status.size()==before && !alt.status.contains(34));
+    assert(cls.status.at(33).ItemCount[0]==3);
+    std::cout<<"QP.4 simulated adapter: actual item counters, progress/loss/completion, turn-in, departure, rejoin, nonzero slot and scoped inspection passed\n";
+#else
+    assert(hs.packets.empty() && hs2.packets.empty());
+    std::cout<<"QP.3 simulated standalone build: automatic sync fails closed without Playerbots\n";
+#endif
+}

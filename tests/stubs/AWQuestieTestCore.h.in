@@ -1,0 +1,190 @@
+#pragma once
+// Deliberately small simulation of the verified core API surface. It cannot
+// validate the actual core ABI, map scheduler, packet delivery or module build.
+#include <array>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using uint8 = std::uint8_t;
+using uint16 = std::uint16_t;
+using uint32 = std::uint32_t;
+using ObjectGuid = std::uint64_t;
+constexpr uint16 MAX_QUEST_LOG_SIZE = 25;
+constexpr uint8 QUEST_OBJECTIVES_COUNT = 4, QUEST_ITEM_OBJECTIVES_COUNT = 6;
+constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT = 4;
+enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED };
+enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY };
+enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL };
+
+struct Quest
+{
+    std::array<int,4> RequiredNpcOrGo{6,0,0,0};
+    std::array<uint32,4> RequiredNpcOrGoCount{8,0,0,0};
+    std::array<uint32,6> RequiredItemId{};
+    std::array<uint32,6> RequiredItemCount{};
+    uint32 flags = QUEST_SPECIAL_FLAGS_KILL;
+    bool HasSpecialFlag(uint32 flag) const { return flags & flag; }
+    uint32 GetPlayersSlain() const { return 0; }
+    uint32 GetRepObjectiveFaction() const { return 0; }
+    uint32 GetRepObjectiveFaction2() const { return 0; }
+    int money = 0;
+    int GetRewOrReqMoney() const { return money; }
+    std::string GetTitle() const { return "Test quest"; }
+};
+struct ObjectMgr
+{
+    std::map<uint32,Quest> quests;
+    Quest const* GetQuestTemplate(uint32 id) const
+    {
+        auto it = quests.find(id);
+        return it == quests.end() ? nullptr : &it->second;
+    }
+};
+inline ObjectMgr objectMgr;
+inline auto* sObjectMgr = &objectMgr;
+
+struct WorldPacket
+{
+    ChatMsg type{};
+    ObjectGuid from{}, to{};
+    std::string wire;
+};
+struct Player;
+struct WorldSession
+{
+    Player* player{};
+    bool headless{}, loading{}, logout{};
+    std::vector<WorldPacket> packets;
+    Player* GetPlayer() const { return player; }
+    bool IsHeadless() const { return headless; }
+    bool PlayerLoading() const { return loading; }
+    bool PlayerLogout() const { return logout; }
+    unsigned GetSecurity() const { return SEC_GAMEMASTER; }
+    void SendPacket(WorldPacket* pkt) { packets.push_back(*pkt); }
+};
+struct Group
+{
+    struct MemberSlot { ObjectGuid guid; };
+    std::vector<MemberSlot> members;
+    bool raid{}, bg{}, bf{};
+    bool isRaidGroup() const { return raid; }
+    bool isBGGroup() const { return bg; }
+    bool isBFGroup() const { return bf; }
+    auto const& GetMemberSlots() const { return members; }
+    bool IsMember(ObjectGuid guid) const
+    {
+        for (auto const& m : members)
+            if (m.guid == guid)
+                return true;
+        return false;
+    }
+};
+struct QuestStatusData
+{
+    QuestStatus Status;
+    std::array<uint16,QUEST_ITEM_OBJECTIVES_COUNT> ItemCount{};
+    QuestStatusData(QuestStatus value = QUEST_STATUS_NONE) : Status(value) {}
+};
+using QuestStatusMap = std::map<uint32,QuestStatusData>;
+struct Player
+{
+    ObjectGuid guid;
+    WorldSession* session;
+    Group* group{};
+    bool inWorld = true;
+    std::array<uint32,MAX_QUEST_LOG_SIZE> quests{};
+    std::array<uint16,MAX_QUEST_LOG_SIZE> counts{};
+    QuestStatusMap status;
+    Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
+    ObjectGuid GetGUID() const { return guid; }
+    WorldSession* GetSession() const { return session; }
+    bool IsInWorld() const { return inWorld; }
+    Group* GetGroup() const { return group; }
+    std::string GetName() const { return std::to_string(guid); }
+    uint32 GetQuestSlotQuestId(uint16 slot) const { return quests.at(slot); }
+    uint16 GetQuestSlotCounter(uint16 slot, uint8) const { return counts.at(slot); }
+    QuestStatus GetQuestStatus(uint32 id) const
+    {
+        auto it = status.find(id);
+        return it == status.end() ? QUEST_STATUS_NONE : it->second.Status;
+    }
+    QuestStatusMap& getQuestStatusMap() { return status; }
+};
+namespace ObjectAccessor
+{
+    inline std::map<ObjectGuid, Player*> players;
+    inline Player* FindPlayer(ObjectGuid guid)
+    {
+        auto it = players.find(guid);
+        return it == players.end() ? nullptr : it->second;
+    }
+}
+struct WorldSessionMgr
+{
+    std::map<uint32,WorldSession*> sessions;
+    auto const& GetAllSessions() const { return sessions; }
+};
+inline WorldSessionMgr sessionMgr;
+inline auto* sWorldSessionMgr = &sessionMgr;
+struct Config
+{
+    bool enabled = true, automatic = true;
+    template<class T> T GetOption(char const* key, T) const
+    {
+        return std::string_view(key) == "AWQuestiePlayerbots.Enabled" ? enabled : automatic;
+    }
+};
+inline Config config;
+inline auto* sConfigMgr = &config;
+struct World
+{
+    bool addon = true;
+    bool getBoolConfig(int) const { return addon; }
+};
+inline World world;
+inline auto* sWorld = &world;
+template<class... T> void LOG_INFO(T&&...) {}
+template<class... T> void LOG_ERROR(T&&...) {}
+
+struct WorldScript
+{
+    explicit WorldScript(char const*) {}
+    virtual ~WorldScript() = default;
+    virtual void OnUpdate(uint32) {}
+    virtual void OnAfterConfigLoad(bool) {}
+};
+namespace Acore::ChatCommands
+{
+    enum class Console { No };
+    struct ChatCommand;
+    using ChatCommandTable = std::vector<ChatCommand>;
+    struct ChatCommand
+    {
+        template<class F> ChatCommand(char const*, F, int, Console) {}
+        ChatCommand(char const*, ChatCommandTable const&) {}
+    };
+}
+struct CommandScript
+{
+    explicit CommandScript(char const*) {}
+    virtual ~CommandScript() = default;
+    virtual Acore::ChatCommands::ChatCommandTable GetCommands() const = 0;
+};
+struct ChatHandler
+{
+    explicit ChatHandler(WorldSession* s = nullptr) : session(s) {}
+    WorldSession* session;
+    WorldSession* GetSession() { return session; }
+    Player* getSelectedPlayer() { return nullptr; }
+    void SendSysMessage(char const*) {}
+    template<class... Args> void PSendSysMessage(char const*, Args&&...) {}
+    static void BuildChatPacket(WorldPacket& p, ChatMsg type, int,
+        ObjectGuid sender, ObjectGuid receiver, std::string_view msg, uint8)
+    { p = {type, sender, receiver, std::string(msg)}; }
+    static void BuildChatPacket(WorldPacket& p, ChatMsg type, int lang,
+        Player const* sender, Player const* receiver, std::string_view msg)
+    { BuildChatPacket(p, type, lang, sender->GetGUID(), receiver->GetGUID(), msg, 0); }
+};
