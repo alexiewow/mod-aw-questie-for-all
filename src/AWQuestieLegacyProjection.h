@@ -6,8 +6,8 @@
 namespace AWQuestie
 {
     // QP.4 compatibility policy ONLY. In particular, do not silently broaden
-    // the established creature predicate to other slot shapes. Future Questie
-    // multi-objective and AW protocol projections will be separate policies.
+    // the established creature predicate to other slot shapes. The QFA.2
+    // multi-objective and future AW protocol projections are separate policies.
     struct LegacyProjection
     {
         bool creature = false;

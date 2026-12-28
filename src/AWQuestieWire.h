@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <span>
 
 namespace AWQuestie
 {
@@ -10,7 +11,22 @@ namespace AWQuestie
 
     enum class ObjectiveType : std::uint8_t { Monster = 'm', Item = 'i' };
 
-    // Questie-335 v5 subset for one creature or item objective.
+    struct Objective
+    {
+        std::uint32_t entity;
+        std::uint32_t done;
+        std::uint32_t required;
+        ObjectiveType type = ObjectiveType::Monster;
+
+        bool SameTarget(Objective const& other) const
+        {
+            return entity == other.entity && type == other.type;
+        }
+
+        bool operator==(Objective const&) const = default;
+    };
+
+    // Questie-335 v5 subset for counted creature and item objective vectors.
     // Return a complete single-part addon message, including prefix and tab.
     class Wire
     {
@@ -19,12 +35,27 @@ namespace AWQuestie
             std::uint32_t done = 0, std::uint32_t required = 0,
             ObjectiveType type = ObjectiveType::Monster)
         {
+            Objective objective{entity, done, required, type};
+            return Encode(kind, quest, std::span<Objective const>(&objective, 1));
+        }
+
+        static constexpr std::size_t MaxObjectives = 10; // 4 NPC + 6 item slots
+
+        static std::string Encode(Message kind, std::uint32_t quest, std::span<Objective const> objectives)
+        {
             if (!quest || quest > 2147483646u)
                 return {};
-            if (kind != Message::Remove && (!entity || entity > 2147483646u ||
-                !required || required > 65535 || done > required ||
-                (type != ObjectiveType::Monster && type != ObjectiveType::Item)))
-                return {};
+            if (kind != Message::Remove)
+            {
+                if (objectives.empty() || objectives.size() > MaxObjectives)
+                    return {};
+                for (auto const& objective : objectives)
+                    if (!objective.entity || objective.entity > 2147483646u ||
+                        !objective.required || objective.required > 65535 ||
+                        objective.done > objective.required ||
+                        (objective.type != ObjectiveType::Monster && objective.type != ObjectiveType::Item))
+                        return {};
+            }
 
             Wire w;
             w.Number(1); // Serializer's outer numeric key
@@ -35,23 +66,30 @@ namespace AWQuestie
             switch (kind)
             {
                 case Message::Snapshot:
-                    // Packet 12 uses a flat numeric array keyed by 1.
+                    // Packet 12, one quest and its complete flat objective vector.
                     w.Number(1);
-                    w.Array(7);
+                    w.Array(static_cast<std::uint8_t>(3 + 4 * objectives.size()));
                     w.Number(1); w.Number(quest);
-                    w.Number(1); w.Number(entity); w.Number(static_cast<std::uint8_t>(type));
-                    w.Number(done); w.Number(required);
+                    w.Number(static_cast<std::uint32_t>(objectives.size()));
+                    for (auto const& obj : objectives)
+                    {
+                        w.Number(obj.entity); w.Number(static_cast<std::uint8_t>(obj.type));
+                        w.Number(obj.done); w.Number(obj.required);
+                    }
                     break;
                 case Message::Update:
                     w.Text("quest"); w.Map(2);
                     w.Text("id"); w.Number(quest);
-                    w.Text("objectives"); w.Array(1);
-                    w.Map(5);
-                    w.Text("id");  w.Number(entity);
-                    w.Text("typ"); w.Text(type == ObjectiveType::Item ? "i" : "m");
-                    w.Text("ful"); w.Number(done);
-                    w.Text("req"); w.Number(required);
-                    w.Text("fin"); w.Byte(done == required ? 17 : 16);
+                    w.Text("objectives"); w.Array(static_cast<std::uint8_t>(objectives.size()));
+                    for (auto const& obj : objectives)
+                    {
+                        w.Map(5);
+                        w.Text("id");  w.Number(obj.entity);
+                        w.Text("typ"); w.Text(obj.type == ObjectiveType::Item ? "i" : "m");
+                        w.Text("ful"); w.Number(obj.done);
+                        w.Text("req"); w.Number(obj.required);
+                        w.Text("fin"); w.Byte(obj.done == obj.required ? 17 : 16);
+                    }
                     break;
                 case Message::Remove:
                     w.Text("id"); w.Number(quest);
@@ -62,6 +100,24 @@ namespace AWQuestie
             if (w.bytes.size() > 255)
                 return {};
             return w.bytes;
+        }
+
+        static std::string EncodeForDelivery(Message& kind, std::uint32_t quest,
+            std::span<Objective const> objectives)
+        {
+            auto packet = Encode(kind, quest, objectives);
+            if (packet.empty() && kind == Message::Update)
+            {
+                // Never split a quest into partial updates. The compact
+                // full snapshot is understood by the same Questie receiver.
+                auto compact = Encode(Message::Snapshot, quest, objectives);
+                if (!compact.empty())
+                {
+                    kind = Message::Snapshot;
+                    return compact;
+                }
+            }
+            return packet;
         }
 
     private:

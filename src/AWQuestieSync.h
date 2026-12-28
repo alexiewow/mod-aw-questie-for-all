@@ -3,32 +3,35 @@
 #include "AWQuestieWire.h"
 #include <map>
 #include <utility>
+#include <vector>
 
 namespace AWQuestie
 {
-    struct Objective
+    struct ObjectiveVector
     {
-        std::uint32_t entity;
-        std::uint32_t done;
-        std::uint32_t required;
-        ObjectiveType type = ObjectiveType::Monster;
+        std::vector<Objective> values;
 
-        bool SameTarget(Objective const& other) const
+        bool SameTarget(ObjectiveVector const& other) const
         {
-            return entity == other.entity && type == other.type;
+            if (values.size() != other.values.size())
+                return false;
+            for (std::size_t i = 0; i < values.size(); ++i)
+                if (!values[i].SameTarget(other.values[i]))
+                    return false;
+            return true;
         }
 
-        bool operator==(Objective const&) const = default;
+        bool operator==(ObjectiveVector const&) const = default;
     };
 
     // One cache per human recipient. Keys identify the bot and quest, not
     // the group or a Player pointer. No game objects outlive a world tick.
-    template<class Guid>
+    template<class Guid, class Value = Objective>
     class SyncState
     {
     public:
         using Key = std::pair<Guid, std::uint32_t>;
-        using Objectives = std::map<Key, Objective>;
+        using Objectives = std::map<Key, Value>;
 
         bool Empty() const { return published.empty(); }
 

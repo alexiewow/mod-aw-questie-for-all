@@ -318,3 +318,98 @@ For native Bloodworks acceptance:
 
 See `docs/AW-Questie-DI-Quest-Share-Policy.md` for the accepted future
 automatic acceptance policy, not implemented in this release.
+
+## QFA.2 verified multi-objective Questie projection
+
+QFA.2 extends the QFA.1 counted-slot collector to publish complete,
+ordered arrays of multiple creature and/or item objectives for managed
+headless bots in ordinary parties. Existing single-objective QP.4
+eligibility is unchanged. Human sources, autonomous bots, exploration,
+gameobject counters, spell/kill-credit remapping, reputation, PvP,
+money and the AW quest-state protocol remain outside this stage.
+
+### Objective identity and ordering
+
+Questie indexes objectives according to its corrected client database,
+not by AzerothCore's original template slot. The small compiled
+interoperability index in `src/AWQuestieMultiLayouts.inc` contains only
+numeric quest IDs and ordered, typed target signatures for 1,571 eligible
+multi-objective layouts from the supplied Questie-335 9.6.0-335 database,
+after classic/TBC/WotLK, 3.3.5/AzerothCore and faction quest corrections.
+Positive entries designate NPC IDs; negative entries designate item IDs.
+This is not a replacement quest database and contains no progress,
+counts, names, quest text or drop/source data. Only layouts agreeing
+between Alliance and Horde correction paths are retained.
+
+The projection checks the actual live template and counters against the
+entire expected signature, maps by unique typed identity, and orders
+the result by Questie's objective index. A missing or extra objective,
+duplicate target, unrecognised layout, unsupported requirement, unknown
+progress, invalid counter or oversized snapshot withholds the whole
+multi-objective quest. We retain the QP.4 legacy projection separately
+so established single-objective behaviour is not changed. The new
+layout index is pinned to the tested addon data, not assumed valid for
+arbitrary Questie databases. The generator and byte comparison in the
+wire regression detect differences in a supplied addon revision; a
+live alternate addon version is not negotiated in this stage.
+
+Every change publishes the complete vector. Small updates use Questie
+message 1; if an update exceeds the 255-byte addon-message limit, use a
+compact complete message 12 snapshot instead. Never split the quest
+into partial vectors. If even a snapshot does not fit, withhold it
+rather than truncate it. Reconciliation removes old tooltip registrations
+(message 2) before a changed/reordered/shrunk vector is re-advertised.
+Existing timeout recovery and per-recipient delivery remain unchanged.
+
+No new configuration settings are needed. On startup look for:
+
+```text
+AWQuestieForAll QFA.2 v1.0 initialised - verified multi-objective Questie projection
+```
+
+### Bloodworks acceptance
+
+Use the existing two human clients with the pinned Questie version and a
+managed AltBot/ClassBot in their ordinary party. The supplied addon has
+the following candidate layouts; verify real quest eligibility and core
+template/counter parity using `.awqp inspect QUEST_ID`.
+
+- Protect the Frontier (52, Elwynn Forest, minimum level 7 in the
+  supplied database): Prowlers (118), Young Forest Bears (822).
+  Actual template counts should be 8 and 5 respectively. This is the
+  first recommended early Human test.
+- The People's Militia (12, Westfall): Defias Trapper (504) and
+  Defias Smuggler (95), both kill counters.
+- Westfall Stew (38, Westfall, minimum level 9 in the supplied database):
+  four item IDs 729, 730, 731, 732, each with its own actual counter.
+  Do not infer counter identity from the order of quest description text.
+- Claws from the Deep (279, Wetlands): NPC 1024 and item 3618;
+  useful for later mixed kill/item live acceptance.
+
+1. Give the selected quest to the bot and ensure both objective counters
+   are known (zero is fine). Check the targeted GM command
+   `.awqp inspect 52`: it should report an eligible QFA.2 multi
+   projection and the two actual counters.
+2. Hover a Prowler and a Young Forest Bear. Both human clients should
+   see the bot's real progress on the appropriate objective. Kill one
+   Prowler and verify its counter changes without changing the bear
+   counter. Kill one bear and verify the reciprocal behaviour.
+3. Repeat with Westfall Stew when convenient: loot individual quest
+   items, hover each bag item or source creature, verify individual
+   counters and ensure unchanged objectives do not disappear.
+4. Complete, turn in or abandon the quest on the bot. All its objective
+   registrations should be removed, without removing other party members'
+   data or other quests on the same bot. Log the bot out and back in
+   with the quest still active to verify removal/rejoin in a separate test.
+5. Recheck a single-objective quest (Kobold Candles/Gold Dust Exchange
+   or a simple kill quest), native human Questie progress and QFA.0
+   PING/PONG. On client /reload, allow the existing recovery snapshot.
+
+The offline wire tests now regenerate the index from the pinned addon
+and compare it byte-for-byte; they exercise the actual Questie receive
+and tooltip registration callbacks for complete vectors, item sources,
+unchanged objectives, removals, shape changes and compact fallback.
+The simulated adapter checks the server state-to-wire mapping even for
+sparse/reordered slots. These are not a native build or live client
+objective-order validation. The optional mixed quest is a candidate
+for live validation, not claimed as tested on Bloodworks.

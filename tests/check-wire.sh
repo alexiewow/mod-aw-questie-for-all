@@ -37,7 +37,12 @@ CPP
 "$tmp/sync" > "$tmp/sync-messages"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$module/src" -x c++ "$module/tests/item-sync.cpp.in" -o "$tmp/item-sync"
 "$tmp/item-sync" > "$tmp/item-sync-messages"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$module/src" -x c++ "$module/tests/multi-sync.cpp.in" -o "$tmp/multi-sync"
+"$tmp/multi-sync" > "$tmp/multi-sync-messages"
 cd "$addon"
+"${LUA:-texlua}" "$module/tests/generate-layouts.lua" > "$tmp/multi-layouts.inc"
+cmp "$module/src/AWQuestieMultiLayouts.inc" "$tmp/multi-layouts.inc"
+printf 'QFA.2 pinned Questie objective layouts verified: %s\n' "$(grep -c '^    {' "$tmp/multi-layouts.inc")"
 # Questie-335 changes how the stream stores bytes in its compatibility layer.
 sed -n '/^local stringchar = string.char$/,/^local _QuestieNameplate = /p' Compat/Compat.lua |
     sed '/^local _QuestieNameplate = /d' > "$tmp/compat.lua"

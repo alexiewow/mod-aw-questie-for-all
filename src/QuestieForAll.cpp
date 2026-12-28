@@ -2,6 +2,7 @@
 #include "AWQuestieSync.h"
 #include "AWQuestieState.h"
 #include "AWQuestieLegacyProjection.h"
+#include "AWQuestieMultiProjection.h"
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "Config.h"
@@ -89,7 +90,7 @@ namespace
         return InLog(bot, id) ? CandidateTemplate(id) : nullptr;
     }
 
-    using Sync = AWQuestie::SyncState<ObjectGuid>;
+    using Sync = AWQuestie::SyncState<ObjectGuid, AWQuestie::ObjectiveVector>;
 
     bool Ready(Player* player)
     {
@@ -226,7 +227,8 @@ namespace
         return state;
     }
 
-    // Existing compatibility projection remains the sole publication path.
+    // Preserve QP.4 single-objective compatibility; only expand when the
+    // complete multi-objective shape matches the pinned Questie layout.
     // Inspection reports the same eligibility, progress, and rejection details
     // from the collected value state, not a second read of live quest data.
     Sync::Objectives Collect(Player* receiver, ChatHandler* trace = nullptr,
@@ -258,15 +260,31 @@ namespace
                     }
                 }
                 if (projected.objective)
-                    desired.emplace(Sync::Key{character.guid, quest.id}, *projected.objective);
+                    desired.emplace(Sync::Key{character.guid, quest.id},
+                        AWQuestie::ObjectiveVector{{*projected.objective}});
+                else if (quest.counted.size() >= 2)
+                {
+                    auto multi = AWQuestie::ProjectMulti(quest);
+                    if (inspect)
+                    {
+                        trace->PSendSysMessage("QFA.2 quest {} multi projection: {} ({})",
+                            quest.id, AWQuestie::MultiResultName(multi.result), multi.objectives.values.size());
+                        for (auto const& obj : multi.objectives.values)
+                            trace->PSendSysMessage("QFA.2 objective {} {} actual={}/{}",
+                                obj.type == ObjectiveType::Item ? "item" : "creature",
+                                obj.entity, obj.done, obj.required);
+                    }
+                    if (multi.result == AWQuestie::MultiResult::Eligible)
+                        desired.emplace(Sync::Key{character.guid, quest.id}, std::move(multi.objectives));
+                }
             }
         return desired;
     }
 #endif
 
-    bool Queue(Player* receiver, Message kind, Sync::Key const& key, AWQuestie::Objective const& objective)
+    bool Queue(Player* receiver, Message kind, Sync::Key const& key, AWQuestie::ObjectiveVector const& objective)
     {
-        std::string wire = AWQuestie::Wire::Encode(kind, key.second, objective.entity, objective.done, objective.required, objective.type);
+        std::string wire = AWQuestie::Wire::EncodeForDelivery(kind, key.second, objective.values);
         if (wire.empty())
             return false;
 
@@ -334,15 +352,15 @@ namespace
             }
             Sync::Objectives desired = Collect(receiver, &trace, request.bot, request.quest);
             auto it = desired.find(Sync::Key{request.bot, request.quest});
-            trace.PSendSysMessage("QP.4 collector: {} eligible objectives; requested objective eligible={}",
+            trace.PSendSysMessage("QFA.2 collector: {} eligible quests; requested quest eligible={}",
                 desired.size(), it != desired.end());
             if (it != desired.end() && active && addon)
             {
                 // Probe the *same* automatic packet builder with actual data,
                 // directly to this GM. Do not mutate the reconciliation cache.
                 bool queued = Queue(receiver, Message::Snapshot, it->first, it->second);
-                trace.PSendSysMessage("QP.4 real snapshot probe: quest {} {}/{} queued={}",
-                    request.quest, it->second.done, it->second.required, queued);
+                trace.PSendSysMessage("QFA.2 real snapshot probe: quest {} objectives={} queued={}",
+                    request.quest, it->second.values.size(), queued);
             }
 #else
             trace.SendSysMessage("QP.4 inspection: Playerbots API unavailable.");
@@ -361,6 +379,8 @@ namespace
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
                 AutoEnabled() ? "enabled" : "disabled", AWQP_HAS_PLAYERBOTS ? "available" : "unavailable");
             LOG_INFO("module", "AWQuestieForAll QFA.1 v1.0 {} - common quest-state collector, QP.4 compatibility projection",
+                reload ? "reloaded" : "initialised");
+            LOG_INFO("module", "AWQuestieForAll QFA.2 v1.0 {} - verified multi-objective Questie projection",
                 reload ? "reloaded" : "initialised");
             if (AutoConfigured() && !AWQP_HAS_PLAYERBOTS)
                 LOG_ERROR("module", "AWQuestieForAll AutoSync unavailable: PlayerbotMgr.h not found at build time");
@@ -426,7 +446,7 @@ namespace
                 // objectives produce no intervening packets.
                 bool refresh = ++state.polls >= 30;
                 state.sync.Reconcile(desired, refresh,
-                    [receiver](Message kind, Sync::Key const& key, AWQuestie::Objective const& obj)
+                    [receiver](Message kind, Sync::Key const& key, AWQuestie::ObjectiveVector const& obj)
                     {
                         return Queue(receiver, kind, key, obj);
                     });

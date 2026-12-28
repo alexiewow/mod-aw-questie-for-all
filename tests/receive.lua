@@ -177,3 +177,78 @@ end
 assert(typedLines==18)
 for _,key in ipairs(keys) do assert(not q.data:KeyExists(key)) end
 print("QP.4 typed item/creature and wolf-source tooltip lifecycle packets passed",typedLines)
+
+-- QFA.2: actual receiver, full arrays and stale-index/target cleanup. The
+-- supplied addon's item rows supply NPC/object drop sources; synthetic
+-- high-ID boundary items are given empty source lists ONLY in this test.
+M.QuestieDB.GetItem=function(_,id)
+    local row=itemDB[id]
+    if not row then
+        assert(id>2147483600)
+        return {name="Boundary item",Sources={}}
+    end
+    local ss={}
+    for _,npc in ipairs(row[2] or {}) do ss[#ss+1]={Id=npc,Type="monster"} end
+    for _,obj in ipairs(row[3] or {}) do ss[#ss+1]={Id=obj,Type="object"} end
+    return {name=row[1],Sources=ss}
+end
+M.QuestieDB.GetObject=function() return {name="Test object"} end
+q:ResetAll()
+expected={}
+local knownKeys={}
+local knownQuests={}
+local multiLines=0
+for line in io.lines(tmp..'/multi-sync-messages') do
+    local sender,kind,id,vector,body=line:match('^(%w+) (%d+) (%d+) ([^ ]+) questie\t(.+)$')
+    kind,id=tonumber(kind),tonumber(id)
+    assert(sender and kind and id and vector and body)
+    local want={}
+    for typ,entity,done,required in vector:gmatch('(%w):(%d+):(%d+):(%d+),') do
+        entity,done,required=tonumber(entity),tonumber(done),tonumber(required)
+        local k=typ..'_'..entity
+        local obj={type=typ,id=entity,fulfilled=done,required=required,keys={[k]=true}}
+        knownKeys[k]=true
+        if typ=='i' then
+            for _,src in ipairs(M.QuestieDB:GetItem(entity).Sources) do
+                local sourceKey=src.Type:sub(1,1)..'_'..src.Id
+                obj.keys[sourceKey]=true; knownKeys[sourceKey]=true
+            end
+        end
+        want[#want+1]=obj
+    end
+    assert(#want>0)
+    expected[sender]=expected[sender] or {}
+    expected[sender][id]=kind~=2 and want or nil
+    knownQuests[id]=true
+    cb.questie('questie',body,kind==1 and 'PARTY' or 'WHISPER',sender)
+    for _,name in ipairs({'Alt','Class'}) do
+        for quest in pairs(knownQuests) do
+            local expectedVector=expected[name] and expected[name][quest]
+            local actual=q:GetQuest(quest,name)
+            if expectedVector then
+                assert(actual and #actual==#expectedVector)
+                for idx,o in ipairs(expectedVector) do
+                    local got=actual[idx]
+                    assert(got.index==idx and got.id==o.id and got.type==o.type and
+                        got.fulfilled==o.fulfilled and got.required==o.required)
+                    assert((not not got.finished)==(o.fulfilled==o.required))
+                end
+            else assert(not actual) end
+            for key in pairs(knownKeys) do
+                local tt=q.data:KeyExists(key) and q.data:GetTooltip(key)[quest]
+                local actualByIndex=tt and tt[name] or {}
+                for idx=1,10 do
+                    local e=expectedVector and expectedVector[idx]
+                    local got=actualByIndex[idx]
+                    if e and e.keys[key] then
+                        assert(got and got.fulfilled==e.fulfilled and got.required==e.required)
+                    else assert(not got) end
+                end
+            end
+        end
+    end
+    multiLines=multiLines+1
+end
+assert(multiLines==23)
+for key in pairs(knownKeys) do assert(not q.data:KeyExists(key)) end
+print("QFA.2 Questie full-vector and tooltip lifecycle packets passed",multiLines)

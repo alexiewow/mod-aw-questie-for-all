@@ -1,0 +1,138 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    using namespace AWQuestie;
+    WorldSession hs, gs, bs, us;
+    bs.headless=us.headless=true;
+    Player human(1,&hs), guest(2,&gs), bot(3,&bs), random(4,&us);
+    Group group;
+    group.members={{1},{2},{3},{4}};
+    for (auto* p : {&human,&guest,&bot,&random})
+    {
+        p->group=&group;
+        ObjectAccessor::players.emplace(p->guid,p);
+    }
+    PlayerbotMgr owner;
+    owner.bots={{3,&bot}};
+    botsMgr.managers={{1,&owner}};
+    sessionMgr.sessions={{1,&hs},{2,&gs}};
+
+    // The supplied corrected Questie database orders quest 52 as 118,822.
+    // Intentionally reverse/sparsify core slots to exercise identity mapping
+    // (these are synthetic core counters, not claims about live quest rows).
+    Quest kill;
+    kill.RequiredNpcOrGo={822,0,118,0};
+    kill.RequiredNpcOrGoCount={5,0,8,0};
+    kill.flags=QUEST_SPECIAL_FLAGS_KILL | QUEST_SPECIAL_FLAGS_CAST;
+    objectMgr.quests.emplace(52,kill);
+    bot.quests[3]=52;
+    bot.status.emplace(52,QUEST_STATUS_INCOMPLETE);
+    bot.counts[3]=2; bot.extraCounts[3][2]=4;
+
+    Quest stew;
+    stew.RequiredNpcOrGo={}; stew.RequiredNpcOrGoCount={};
+    stew.RequiredItemId={732,0,729,731,0,730};
+    stew.RequiredItemCount={3,0,3,3,0,3};
+    stew.flags=0;
+    objectMgr.quests.emplace(38,stew);
+    bot.quests[8]=38;
+    bot.status.emplace(38,QUEST_STATUS_INCOMPLETE);
+    bot.status.at(38).ItemCount={3,0,0,1,0,2};
+    bot.counts[8]=99; // item progress must come from status row
+
+    Quest mixed;
+    mixed.RequiredNpcOrGo={0,1024,0,0};
+    mixed.RequiredNpcOrGoCount={0,12,0,0};
+    mixed.RequiredItemId[4]=3618; mixed.RequiredItemCount[4]=1;
+    objectMgr.quests.emplace(279,mixed);
+    bot.quests[10]=279;
+    bot.status.emplace(279,QUEST_STATUS_INCOMPLETE);
+    bot.extraCounts[10][1]=3;
+    bot.status.at(279).ItemCount[4]=0;
+
+    auto state=CollectCharacter(&bot);
+    auto mk=ProjectMulti(state.quests[0]);
+    auto mi=ProjectMulti(state.quests[1]);
+    auto mm=ProjectMulti(state.quests[2]);
+    ObjectiveVector k{{{118,4,8},{822,2,5}}};
+    ObjectiveVector i{{{729,0,3,ObjectiveType::Item},{730,2,3,ObjectiveType::Item},
+        {731,1,3,ObjectiveType::Item},{732,3,3,ObjectiveType::Item}}};
+    ObjectiveVector m{{{1024,3,12},{3618,0,1,ObjectiveType::Item}}};
+    assert(mk.result==MultiResult::Eligible && mk.objectives==k);
+    assert(mi.result==MultiResult::Eligible && mi.objectives==i);
+    assert(mm.result==MultiResult::Eligible && mm.objectives==m);
+
+    // Unsupported, unknown, mismatched, duplicate or extra raw slots must
+    // withhold the entire multi-objective quest, never a partial vector.
+    auto bad=state.quests[0]; bad.counted[0].target=999;
+    assert(ProjectMulti(bad).result==MultiResult::ShapeMismatch);
+    bad=state.quests[0]; bad.counted.push_back(bad.counted[0]);
+    assert(ProjectMulti(bad).result==MultiResult::ShapeMismatch);
+    bad=state.quests[0]; bad.counted[0].target=-822;
+    assert(ProjectMulti(bad).result==MultiResult::ShapeMismatch);
+    bad=state.quests[0]; bad.counted.push_back({SlotSource::Item,0,0,5,0});
+    assert(ProjectMulti(bad).result==MultiResult::ShapeMismatch);
+    bad=state.quests[0]; bad.kill=false;
+    assert(ProjectMulti(bad).result==MultiResult::UnsupportedRequirements);
+    bad=state.quests[0]; bad.explorationOrEvent=true;
+    assert(ProjectMulti(bad).result==MultiResult::UnsupportedRequirements);
+    bad=state.quests[0]; bad.reputationFaction1=72;
+    assert(ProjectMulti(bad).result==MultiResult::UnsupportedRequirements);
+    bad=state.quests[0]; bad.lifecycle=QuestLifecycle::Failed;
+    assert(ProjectMulti(bad).result==MultiResult::UnsupportedRequirements);
+    bad=state.quests[0]; bad.id=999999;
+    assert(ProjectMulti(bad).result==MultiResult::NoLayout);
+    bad=state.quests[1]; bad.counted[0].done.reset();
+    assert(ProjectMulti(bad).result==MultiResult::InvalidCounter);
+    bad=state.quests[1]; bad.counted[0].done=4;
+    assert(ProjectMulti(bad).result==MultiResult::InvalidCounter);
+    bad=state.quests[1]; bad.counted.pop_back();
+    assert(ProjectMulti(bad).result==MultiResult::ShapeMismatch);
+
+    AWQuestieForAllWorld bridge;
+    auto tick=[&]{bridge.OnUpdate(1000);};
+    auto both=[&](std::size_t pos,Message kind,uint32 quest,ObjectiveVector const& v) {
+        auto actual=kind;
+        auto wire=Wire::EncodeForDelivery(actual,quest,v.values);
+        for (auto* s:{&hs,&gs})
+        {
+            auto const& p=s->packets.at(pos);
+            assert(p.from==3 && p.to==s->player->guid && p.wire==wire);
+            assert(p.type==(actual==Message::Update?CHAT_MSG_PARTY:CHAT_MSG_WHISPER));
+        }
+    };
+    auto size=[&](std::size_t count){
+        assert(hs.packets.size()==count && gs.packets.size()==count);
+        assert(bs.packets.empty() && us.packets.empty());
+    };
+    tick(); size(3);
+    both(0,Message::Snapshot,38,i); both(1,Message::Snapshot,52,k); both(2,Message::Snapshot,279,m);
+    tick(); size(3);
+    bot.extraCounts[3][2]=5; k.values[0].done=5;
+    bot.status.at(38).ItemCount[5]=1; i.values[1].done=1;
+    tick(); size(5);
+    both(3,Message::Update,38,i); both(4,Message::Update,52,k);
+    bot.status.at(279).ItemCount[4]=1; m.values[1].done=1;
+    tick(); size(6);
+    both(5,Message::Update,279,m);
+    // Template/Questie mismatch withdraws the whole previously published quest.
+    objectMgr.quests.at(52).RequiredNpcOrGo[2]=999;
+    tick(); size(7); both(6,Message::Remove,52,k);
+    objectMgr.quests.at(52)=kill;
+    tick(); size(8); both(7,Message::Snapshot,52,k);
+    bot.quests[8]=0;
+    tick(); size(9); both(8,Message::Remove,38,i);
+    bot.group=nullptr;
+    tick(); size(11); both(9,Message::Remove,52,k); both(10,Message::Remove,279,m);
+    bot.group=&group;
+    tick(); size(13); both(11,Message::Snapshot,52,k); both(12,Message::Snapshot,279,m);
+
+    RequestInspect(2,3,279);
+    tick(); assert(hs.packets.size()==13 && gs.packets.size()==14);
+    assert(gs.packets.back().wire==Wire::Encode(Message::Snapshot,279,m.values));
+    assert(bot.status.at(279).ItemCount[4]==1 && bot.extraCounts[3][2]==5);
+    std::cout<<"QFA.2 multi adapter: verified layout mapping, real per-slot counts, 12 rejection cases, full-vector updates, mismatch withdrawal, two recipients, departure/rejoin and scoped inspection passed\n";
+}

@@ -20,3 +20,5 @@ build_run
 # the same simulated core and Playerbots API.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/collector.cpp.in" -o "$tmp/collector"
 "$tmp/collector"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/multi-adapter.cpp.in" -o "$tmp/multi-adapter"
+"$tmp/multi-adapter"

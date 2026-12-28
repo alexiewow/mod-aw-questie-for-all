@@ -1,0 +1,101 @@
+#include "AWQuestieSync.h"
+#include <cassert>
+#include <iostream>
+#include <tuple>
+
+using namespace AWQuestie;
+using Sync = SyncState<unsigned, ObjectiveVector>;
+using Event = std::tuple<Message, Sync::Key, ObjectiveVector>;
+
+int main()
+{
+    Sync state, otherRecipient;
+    Sync::Objectives desired;
+    std::vector<Event> events;
+    Sync::Key alt{1,12}, cls{2,12}, items{1,38}, mixed{1,279}, huge{1,7777};
+    ObjectiveVector kill{{{504,2,15},{95,7,15}}};
+    ObjectiveVector kill2{{{504,3,15},{95,7,15}}};
+    ObjectiveVector reversed{{{95,7,15},{504,3,15}}};
+    ObjectiveVector shorter{{{95,7,15}}};
+    ObjectiveVector clsKill{{{504,0,15},{95,1,15}}};
+    ObjectiveVector stew{{{729,0,3,ObjectiveType::Item},{730,1,3,ObjectiveType::Item},
+        {731,2,3,ObjectiveType::Item},{732,3,3,ObjectiveType::Item}}};
+    ObjectiveVector stew2=stew; stew2.values[1].done=0;
+    ObjectiveVector mix{{{1024,1,12},{3618,2,6,ObjectiveType::Item}}};
+    ObjectiveVector mix2=mix; mix2.values[0].done=12; mix2.values[1].done=6;
+    ObjectiveVector big;
+    for (unsigned i=0;i<6;++i)
+        big.values.push_back({2147483646u-i,65534,65535,i%2?ObjectiveType::Item:ObjectiveType::Monster});
+    ObjectiveVector maxShape;
+    for (unsigned n=1;n<=Wire::MaxObjectives;++n) maxShape.values.push_back({n,0,10});
+    assert(!Wire::Encode(Message::Snapshot,huge.second,maxShape.values).empty());
+    auto tooLargePacket=big;
+    while (tooLargePacket.values.size()<Wire::MaxObjectives) tooLargePacket.values.push_back(big.values[0]);
+    assert(Wire::Encode(Message::Snapshot,huge.second,tooLargePacket.values).empty());
+    auto big2=big; big2.values[3].done=65535;
+    assert(Wire::Encode(Message::Update,huge.second,big.values).empty());
+    assert(!Wire::Encode(Message::Snapshot,huge.second,big.values).empty());
+    auto tooBig=big; while (tooBig.values.size()<=Wire::MaxObjectives) tooBig.values.push_back(big.values[0]);
+    assert(Wire::Encode(Message::Snapshot,huge.second,tooBig.values).empty());
+    auto bad=kill; bad.values[1].done=16;
+    assert(Wire::Encode(Message::Snapshot,alt.second,bad.values).empty());
+    assert(Wire::Encode(Message::Update,alt.second,bad.values).empty());
+    assert(Wire::Encode(Message::Snapshot,alt.second,std::span<Objective const>{}).empty());
+
+    auto send = [&](Message kind, Sync::Key const& key, ObjectiveVector const& objectives)
+    {
+        events.emplace_back(kind,key,objectives);
+        auto actual=kind;
+        auto wire=Wire::EncodeForDelivery(actual,key.second,objectives.values);
+        assert(!wire.empty() && wire.size()<=255);
+        assert(actual==kind || (kind==Message::Update && actual==Message::Snapshot && key==huge));
+        std::cout << (key.first==1?"Alt":"Class") << ' ' << static_cast<unsigned>(actual) << ' '
+            << key.second << ' ';
+        for (auto const& obj : objectives.values)
+            std::cout << static_cast<char>(obj.type) << ':' << obj.entity << ':' << obj.done << ':' << obj.required << ',';
+        std::cout << ' ' << wire << '\n';
+        return true;
+    };
+    unsigned checks=0;
+    auto step=[&](std::vector<Event> const& expected,bool refresh=false) {
+        state.Reconcile(desired,refresh,send); assert(events==expected); events.clear(); ++checks;
+    };
+    desired={{alt,kill},{cls,clsKill},{items,stew},{mixed,mix},{huge,big}};
+    step({{Message::Snapshot,alt,kill},{Message::Snapshot,items,stew},
+        {Message::Snapshot,mixed,mix},{Message::Snapshot,huge,big},{Message::Snapshot,cls,clsKill}});
+    step({});
+    desired[alt]=kill2; desired[items]=stew2; desired[mixed]=mix2; desired[huge]=big2;
+    step({{Message::Update,alt,kill2},{Message::Update,items,stew2},
+        {Message::Update,mixed,mix2},{Message::Update,huge,big2}});
+    step({});
+    step({{Message::Snapshot,alt,kill2},{Message::Snapshot,items,stew2},
+        {Message::Snapshot,mixed,mix2},{Message::Snapshot,huge,big2},{Message::Snapshot,cls,clsKill}},true);
+    // Shape/index changes must clean up old tooltips before publishing.
+    desired[alt]=reversed;
+    step({{Message::Remove,alt,kill2},{Message::Snapshot,alt,reversed}});
+    desired[alt]=shorter;
+    step({{Message::Remove,alt,reversed},{Message::Snapshot,alt,shorter}});
+    desired.erase(items); desired.erase(mixed);
+    step({{Message::Remove,items,stew2},{Message::Remove,mixed,mix2}});
+    desired.erase(alt); desired.erase(huge);
+    step({{Message::Remove,alt,shorter},{Message::Remove,huge,big2}});
+    step({});
+    desired.clear();
+    step({{Message::Remove,cls,clsKill}});
+    assert(state.Empty());
+    // Failed removal must block a shape replacement, then retry.
+    Sync fail;
+    Sync::Objectives f{{alt,kill}};
+    assert(otherRecipient.Empty());
+    unsigned attempts=0;
+    auto success=[](Message,Sync::Key const&,ObjectiveVector const&){return true;};
+    fail.Reconcile(f,false,success); f[alt]=shorter;
+    fail.Reconcile(f,false,[&](Message m,Sync::Key const&,ObjectiveVector const&){
+        assert(m==Message::Remove); ++attempts; return false;
+    });
+    assert(attempts==1 && !fail.Empty());
+    fail.Reconcile(f,false,success);
+    fail.Reconcile({},false,success);
+    assert(fail.Empty());
+    std::cerr << "QFA.2 vector reconciliation: " << checks << " scenarios passed; oversized update fallback and failed removal passed\n";
+}
