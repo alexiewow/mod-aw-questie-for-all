@@ -193,6 +193,11 @@ function P.Receive(prefix, msg, channel, sender)
         invalidate(); P.epoch=nil; P.retry=false; P.tries=3
         say(kind .. " " .. rest); return
     end
+    if kind == "POLICY" then
+        local mode,status=rest:match("^([a-z]+)\t([a-z]+)$")
+        if mode and status then say("Bot quest share preference "..mode..": "..status) end
+        return
+    end
     if kind == "META_DENIED" then
         say("Metadata unavailable for quest "..rest); return
     end
@@ -282,6 +287,13 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             end
         end
         if not found then say("Quest "..id.." not in current ready catalogue") end
+    elseif cmd:match("^policy ") then
+        local mode=cmd:match("^policy ([a-z]+)$")
+        if mode~="default" and mode~="no" and mode~="strategy" and mode~="all" then
+            say("Use /awq policy default|no|strategy|all"); return
+        end
+        if not P.valid then say("No authoritative baseline"); return end
+        SendAddonMessage("AWQ","2\tPOLICY\t"..P.nonce.."\t"..mode,"WHISPER",UnitName("player"))
     elseif cmd:match("^meta %d+$") then
         local id=cmd:match("%d+$")
         if not P.valid then say("No authoritative baseline"); return end
@@ -300,5 +312,5 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             invalidate(); P.tries=1; P.last=GetTime()
             SendAddonMessage("AWQ","2\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
         else hello(true) end
-    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump or /awq resync") end
+    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump, /awq policy all or /awq resync") end
 end

@@ -99,5 +99,21 @@ int main()
     assert(has(oc,"WELCOME\ta\t3") && !has(overflow,"R1:62="));
     auto v=BuildAWView(&a,2,62);
     assert(v.records.at("T62").size()<16384);
-    std::cout<<"QFA.5b v2 adapter: localised metadata and labels, class/capability mask, scope, stable token/revision, reward/reaccept, abandon, unknown removal, event overflow and metadata denial passed\n";
+    namespace Share=AWQuestie::Sharing;
+    assert(!AP::Parse("AWQ\t1\tPOLICY\ta\tall"));
+    assert(!AP::Parse("AWQ\t2\tPOLICY\ta\tall\t2"));
+    assert(!AP::Parse("AWQ\t2\tPOLICY\ta\tinvalid"));
+    assert(AP::Parse("AWQ\t2\tPOLICY\ta\tstrategy")->policy==Share::Mode::Strategy);
+    request("AWQ\t2\tPOLICY\twrong\tall"); poll(); receive();
+    assert(!Share::Preferences<ObjectGuid>::Get(1));
+    request("AWQ\t2\tPOLICY\ta\tall"); poll(); auto [pp,pr]=receive();
+    assert(has(pr,"POLICY\t3\tall\tok") && Share::Preferences<ObjectGuid>::Get(1)==Share::Mode::All);
+    assert(!Share::Preferences<ObjectGuid>::Get(2));
+    poll(); receive(); // cooldown
+    request("AWQ\t2\tPOLICY\ta\tdefault"); poll(); auto [dp,dr]=receive();
+    assert(has(dr,"POLICY\t3\tdefault\tok") && !Share::Preferences<ObjectGuid>::Get(1));
+    config.shareOverride=false; poll(); receive();
+    request("AWQ\t2\tPOLICY\ta\tall"); poll(); auto [xp,xr]=receive();
+    assert(has(xr,"POLICY\t3\tall\tdisabled") && !Share::Preferences<ObjectGuid>::Get(1));
+    std::cout<<"QFA.5b v2 adapter: localised metadata and labels, class/capability mask, scope, stable token/revision, reward/reaccept, abandon, unknown removal, event overflow, metadata denial and authenticated own session preference passed\n";
 }

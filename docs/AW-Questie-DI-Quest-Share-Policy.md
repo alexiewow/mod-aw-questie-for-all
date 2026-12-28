@@ -65,3 +65,18 @@ share responses and QFA.0 trace establish the controller-specific gap in
 this tested Playerbots configuration. QFA.0 itself never accepted a quest.
 ClassBot-specific observation and remaining negative live scenarios were
 deferred; they are not claimed as tested.
+
+## QFA.6 implementation
+
+QFA.6 implements the policy above. See README.md for the native-offer
+correlation, protocol request, safety boundaries and acceptance plan.
+The preference acknowledgement means session storage only, not ownership
+of or authority over any particular bot. The diagnostic addon deliberately
+does not persist it; QuestieLog will do so.
+
+QFA.6 v1.1 resolves genuine, unconsumed offers denied by policy or
+pre-acceptance validation through the native quest-push decline handler,
+which sends a normal decline notification and clears the divider. This
+also applies to realm no with overrides disabled; native processing still
+has precedence. Offers with uncertain identity or scope are left alone.
+No direct divider mutation, no retry, and master-disable remains inert.

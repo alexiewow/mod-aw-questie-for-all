@@ -800,3 +800,103 @@ Management permissions and actual quest operations are deferred to QFA.6/7.
 Completion parity is a QuestieLog client requirement at QFA.8; the remaining
 unverified remote leaderboard classifications must be addressed there rather
 than silently presenting a misleading percentage.
+
+## QFA.6 — native shared-quest acceptance
+
+The module can accept an ordinary genuine quest share on an eligible
+Playerbot after native core/Playerbots processing. This works with the
+standard client quest log and does not require Questie or QuestieLog.
+
+```ini
+AWQuestieForAll.BotsAutoAcceptQuests = strategy
+AWQuestieForAll.AllowQuestSharePolicyOverride = 1
+```
+
+- `no`: do not automatically accept through this module.
+- `strategy` (default): respect either the receiving bot's `quest` or
+  `accept all quests` non-combat strategy.
+- `all`: accept eligible shares irrespective of those strategies.
+- An authenticated AWQP v2 client may request its own session preference
+  (`default`, `no`, `strategy`, `all`) when overrides are allowed. Only
+  verified manager ownership of a receiving bot makes that preference
+  effective. Party leadership, the sharer's preference, and an AI's
+  current leader do not establish ownership. No verified controller means
+  realm default. A preference is cleared at character login/logout.
+- This policy controls the module only. It neither prevents native
+  auto-accept nor changes Playerbots strategies. No upstream patches.
+  Without Playerbots headers the acceptance path is disabled; the
+  catalogue and standard Questie path still function.
+
+The module correlates an incoming native share request, a matching
+server-to-sharer sharing result, and the actual native quest-details
+packet sent to the receiving headless session. This distinguishes a
+genuine share from a spell-started quest or ordinary quest dialogue.
+A bounded queue allows native handling 500 ms of grace; offers expire
+after five seconds, and competing dialogues or logout invalidate them.
+The world poll checks readiness, the live divider, party/map scope,
+actual bot identity, controller policy, active sharer holding,
+shareability, interaction, eligibility and capacity. It calls the native
+accept handler only once and verifies that the quest is really in the
+recipient's active log. QFA.6 v1.1 also invokes the native
+`HandleQuestPushResult` decline path for a verified, unconsumed bot
+offer denied by policy or rejected by the pre-acceptance validation
+checks. This sends the ordinary decline response to the sharer and lets
+the core clear the divider. No direct quest or divider mutation. Native
+acceptance, expired or superseded offers, humans, unavailable bots,
+and changed or unverified party scope are not declined. The module
+does not retry an attempted native acceptance, even if it fails.
+Realm policy no (including with overrides disabled) declines valid
+unconsumed offers; a disabled module or invalid configuration remains
+inert. Every successful module acceptance is logged; other processed
+outcomes are logged with DevelopmentProbe=1. The log field decline is
+cleared, not-cleared, or not-attempted. A not-cleared outcome is not
+retried or force-cleared.
+
+AWQP v2: self-whisper `AWQ TAB 2 TAB POLICY TAB nonce TAB mode` after
+HELLO. The reply is `AWQ TAB 2 TAB POLICY TAB epoch TAB mode TAB status`
+(status ok, disabled, or capacity). There is no bot or quest ID in this
+request and the reply acknowledges storage of the session preference,
+not authority over a particular bot. The diagnostic addon provides
+`/awq policy default|no|strategy|all`. The probe does not persist the
+preference; future QuestieLog will save and reapply it.
+
+### QFA.6 acceptance
+
+1. Apply QFA.6 v1.0 after QFA.5b, then the incremental v1.1 patch.
+   Run check-wire.sh, check-adapter.sh and
+   check-probe.sh (the last also runs check-share.sh). Build on
+   Bloodworks. Set the two configuration properties above, and enable
+   DevelopmentProbe for outcome diagnostics. Check QFA.6 startup
+   for a valid policy and available Playerbots API.
+2. Use two humans and one eligible bot with room in its log. Arrange
+   one human as the bot controller and the other as party leader.
+   Use an ordinary sharable quest (not native auto-accept) held by
+   the non-controller but not the bot. Disable both relevant NC
+   strategies on the bot. With default strategy policy and no override,
+   share from the non-controller: policy-denied, no module acceptance.
+3. Install the updated AWQuestieProbe on both clients. After full baseline,
+   request all on the non-controller and wait for the acknowledgement.
+   Repeat the share: still denied for this bot. Request all on the
+   controller and repeat: accepted; verify actual active log and AWQP
+   holding. With v1.1, the first two attempts should send a native
+   decline response and log result=policy-denied decline=cleared.
+   Repeat A/B/C without logging out the bot or manually clearing its
+   divider. Rejected offers from before the upgrade may require one
+   logout/resummon to reset. Do not treat a busy response or absent
+   sharing packet as a policy test.
+4. On another ordinary offer, restore controller preference to default,
+   enable accept all quests on the bot, and share from the non-controller:
+   strategy permits the pending offer. Set controller preference to no
+   for another non-controller offer: module denies even with that strategy.
+   A native acceptance by Playerbots (e.g. from its master) may still
+   occur under no, and must not be duplicated by this module. A
+   genuine offer still pending at the grace poll is declined instead
+   of left busy.
+5. Verify a normal human recipient is never auto-accepted by the module,
+   and ordinary Questie/AWQP progress still updates. The automated suite
+   exercises capacity, eligibility, stale/competing offers, scope, bounds,
+   configuration and disabled overrides. Live validation of those
+   negative cases and ClassBot-specific ownership is still desirable.
+
+Remote quest abandonment and the separate Playerbots obsolete-quest
+cleanup/exploration improvements are not included in this increment.

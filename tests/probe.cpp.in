@@ -80,6 +80,14 @@ int main()
     assert(!whisper("AWQ\t2\tMETA\tvalid\t62"));
     auto [meta, noReset2] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
     assert(meta.size()==1 && meta.at(human.guid).quest==62 && noReset2.empty());
+    assert(!whisper("AWQ\t2\tPOLICY\tvalid\tall", &human, &other));
+    assert(!whisper("AWQ\t2\tPOLICY\tvalid\tall", &bot, &bot));
+    assert(!whisper("AWQ\t2\tPOLICY\tvalid\tall\t2"));
+    auto [noPolicy, noReset3] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(noPolicy.empty() && noReset3.empty());
+    assert(!whisper("AWQ\t2\tPOLICY\tvalid\tall"));
+    auto [policy, noReset4] = AWQuestie::Protocol::Inbox<ObjectGuid>::Take();
+    assert(policy.size()==1 && policy.at(human.guid).policy==AWQuestie::Sharing::Mode::All && noReset4.empty());
     config.awqp=false; config.probe=true; a.security=SEC_GAMEMASTER;
 
     auto details = [](ObjectGuid recipient, ObjectGuid sharer, uint32 quest)

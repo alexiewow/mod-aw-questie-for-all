@@ -1,0 +1,214 @@
+#include "../src/AWQuestieShare.cpp"
+#include <cassert>
+#include <iostream>
+int main()
+{
+    AWQuestieShareWorld worldScript;
+    AWQuestieSharePackets packets;
+    AWQuestieShareSessions sessions;
+    WorldSession sa,sb,sc,sd;
+    Player pally({1},&sa),alt({2},&sb),shooter({3},&sc),other({4},&sd);
+    sb.headless=true;
+    Group group{{pally.guid,alt.guid,shooter.guid}};
+    pally.group=alt.group=shooter.group=&group;
+    ObjectAccessor::players={{pally.guid,&pally},{alt.guid,&alt},{shooter.guid,&shooter},{other.guid,&other}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd}};
+    pally.quests[0]=shooter.quests[0]=47;
+    pally.quests[1]=shooter.quests[1]=60;
+    objectMgr.quests[47]={47,0}; objectMgr.quests[60]={60,0};
+    config.probe=false; config.awqp=false;
+    worldScript.OnAfterConfigLoad(false);
+    auto inbound=[&](Player& from,uint32 quest)
+    {
+        WorldPacket push(CMSG_PUSHQUESTTOPARTY,4);
+        push << quest;
+        assert(packets.CanPacketReceive(from.session,push));
+        assert(push.pos==0);
+    };
+    auto ticket=[&](Player& from,ObjectGuid to,uint8 msg=QUEST_PARTY_MSG_SHARING_QUEST)
+    {
+        WorldPacket result(MSG_QUEST_PUSH_RESULT,9);
+        result << to << msg;
+        packets.OnPacketSent(from.session,result);
+    };
+    auto details=[&](Player& from,uint32 quest)
+    {
+        alt.divider=from.guid;
+        WorldPacket p(SMSG_QUESTGIVER_QUEST_DETAILS,20);
+        p << alt.guid << from.guid << quest;
+        p.rpos(3);
+        packets.OnPacketSent(&sb,p);
+        assert(p.pos==3);
+    };
+    auto offer=[&](Player& from,uint32 quest=47)
+    {
+        inbound(from,quest); ticket(from,alt.guid); details(from,quest);
+    };
+#if !AWQ_SHARE_PLAYERBOTS
+    offer(shooter);
+    worldScript.OnUpdate(1000);
+    assert(!captureOffers && sb.nativeCalls==0 && sb.nativeDeclines==0 && alt.quests[0]==0);
+    std::cout<<"QFA.6 standalone: no Playerbots API, automatic mutation disabled\n";
+#else
+    PlayerbotAI ai{&alt};
+    PlayerbotMgr owner{&pally,{{alt.guid,&alt}}};
+    PlayerbotMgr nonowner{&shooter,{}};
+    playerbotsMgr.ais={{alt.guid,&ai}};
+    playerbotsMgr.managers={{pally.guid,&owner},{shooter.guid,&nonowner}};
+    auto clear=[&]{
+        alt.quests={}; alt.divider={}; sb.nativeCalls=0; sb.nativeDeclines=0; sb.nativeAccept=true;
+        sa.packets.clear(); sc.packets.clear();
+        shareOffers.Clear();
+    };
+    auto poll=[&]{ProcessReady(Share::Clock::now()+std::chrono::seconds(1));};
+    auto attempt=[&](Player& from,bool expected,bool declined=false)
+    {
+        clear(); offer(from); poll();
+        assert((sb.nativeCalls==1)==expected);
+        assert((alt.quests[0]==47)==expected);
+        if(expected) assert(sb.nativeSharer==from.guid && sb.nativeQuest==47 && alt.divider==ObjectGuid{});
+        assert(sb.nativeDeclines==(declined?1u:0u));
+        if(declined)
+        {
+            assert(sb.declinedSharer==from.guid && sb.declinedQuest==47 && alt.divider==ObjectGuid{});
+            assert(from.session->packets.size()==1);
+            auto result=from.session->packets.back();
+            ObjectGuid recipient; uint8 code=0;
+            result >> recipient >> code;
+            assert(result.opcode==MSG_QUEST_PUSH_RESULT && recipient==alt.guid && code==QUEST_PARTY_MSG_DECLINE_QUEST);
+        }
+        poll();
+        assert(sb.nativeCalls==(expected?1u:0u) && sb.nativeDeclines==(declined?1u:0u)); // no retries
+    };
+    // Strategy default: no Questie, no AWQP, no development probe.
+    attempt(shooter,false,true);
+    ai.quest=true; attempt(shooter,true); ai.quest=false;
+    ai.all=true; attempt(shooter,true); ai.all=false;
+    // Preference belongs to manager owner, not the sharer.
+    Preferences::Set(shooter.guid,Share::Mode::All);
+    attempt(shooter,false,true);
+    Preferences::Set(pally.guid,Share::Mode::All);
+    attempt(shooter,true);
+    pally.group=nullptr; group.members.erase(group.members.begin());
+    attempt(shooter,true); // controller outside party, still owns bot
+    pally.group=&group; group.members.insert(group.members.begin(),pally.guid);
+    Preferences::Set(pally.guid,Share::Mode::No);
+    ai.quest=true; attempt(shooter,false,true);
+    sessions.OnPlayerLogout(&pally);
+    assert(!Preferences::Get(pally.guid));
+    attempt(shooter,true); ai.quest=false;
+    Preferences::Set(pally.guid,Share::Mode::All);
+    config.shareOverride=false; worldScript.OnAfterConfigLoad(true);
+    assert(!Preferences::Get(pally.guid)); attempt(shooter,false,true);
+    config.shareMode="all"; worldScript.OnAfterConfigLoad(true);
+    attempt(shooter,true); attempt(pally,true);
+    config.shareMode="no"; worldScript.OnAfterConfigLoad(true);
+    attempt(shooter,false,true); assert(captureOffers);
+    config.shareOverride=true; worldScript.OnAfterConfigLoad(true);
+    Preferences::Set(pally.guid,Share::Mode::All);
+    attempt(shooter,true);
+    config.shareMode="invalid"; worldScript.OnAfterConfigLoad(true);
+    attempt(shooter,false); assert(!captureOffers);
+    config.shareMode="all"; worldScript.OnAfterConfigLoad(true);
+    // No reliance on absent or ambiguous manager ownership.
+    playerbotsMgr.ais.clear(); attempt(shooter,false); playerbotsMgr.ais={{alt.guid,&ai}};
+    // Scope/eligibility/capacity restrictions and authoritative source item checks.
+    group.raid=true; attempt(shooter,false); group.raid=false;
+    group.bg=true; attempt(shooter,false); group.bg=false;
+    group.bf=true; attempt(shooter,false); group.bf=false;
+    shooter.group=nullptr; attempt(shooter,false); shooter.group=&group;
+    shooter.map=1; attempt(shooter,false); shooter.map=0;
+    shooter.inWorld=false; attempt(shooter,false); shooter.inWorld=true;
+    sb.loading=true; attempt(shooter,false); sb.loading=false;
+    alt.bind=true; attempt(shooter,false,true); alt.bind=false;
+    alt.interact=false; attempt(shooter,false,true); alt.interact=true;
+    shooter.shareable=false; attempt(shooter,false,true); shooter.shareable=true;
+    shooter.quests[0]=0; attempt(shooter,false,true); shooter.quests[0]=47;
+    alt.eligible=false; attempt(shooter,false,true); alt.eligible=true;
+    alt.capacity=false; attempt(shooter,false,true); alt.capacity=true;
+    objectMgr.quests[47].sourceItem=900; objectMgr.items[900].SellPrice=1;
+    attempt(shooter,false,true); objectMgr.items[900].SellPrice=0; attempt(shooter,true);
+    objectMgr.quests[47].sourceItem=0;
+    // Live A/B/C reproduction: native share rejects busy recipients.
+    // No reset/relog or artificial divider clear between attempts.
+    config.shareMode="strategy"; worldScript.OnAfterConfigLoad(true);
+    Preferences::Clear(); clear();
+    auto freshOffer=[&](Player& from)
+    {
+        assert(alt.divider==ObjectGuid{}); // otherwise core returns BUSY
+        offer(from); poll();
+    };
+    freshOffer(shooter);
+    assert(sb.nativeDeclines==1 && sb.nativeCalls==0 && alt.quests[0]==0);
+    Preferences::Set(shooter.guid,Share::Mode::All);
+    freshOffer(shooter);
+    assert(sb.nativeDeclines==2 && sb.nativeCalls==0 && alt.quests[0]==0);
+    Preferences::Set(pally.guid,Share::Mode::All);
+    freshOffer(shooter);
+    assert(sb.nativeDeclines==2 && sb.nativeCalls==1 && alt.quests[0]==47 && alt.divider==ObjectGuid{});
+    poll(); assert(sb.nativeDeclines==2 && sb.nativeCalls==1);
+    // Policy-denied is not enough without genuine offer evidence and
+    // verified bot/party scope. In particular, a human is never declined.
+    Preferences::Clear();
+    clear(); sb.headless=false; offer(shooter); poll();
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0 && alt.divider==shooter.guid);
+    sb.headless=true;
+    clear(); offer(shooter); alt.divider=pally.guid; poll();
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0 && alt.divider==pally.guid);
+    clear(); offer(shooter); details(shooter,60); poll();
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0 && alt.divider==shooter.guid);
+    clear(); offer(shooter); alt.quests[4]=47; poll();
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0 && alt.quests[4]==47);
+    clear(); offer(shooter); sessions.OnPlayerLogout(&shooter); poll();
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0);
+    clear(); offer(shooter); ProcessReady(Share::Clock::now()+Share::OfferLifetime+std::chrono::seconds(1));
+    assert(sb.nativeDeclines==0 && sb.nativeCalls==0);
+    config.shareMode="all"; worldScript.OnAfterConfigLoad(true);
+    std::cout<<"QFA.6 v1.1 native decline: exact response, no busy divider, A/B/C without relog, no duplicate or unsafe decline passed\n";
+    // Native path already accepted or cleared the divider during grace.
+    clear(); offer(shooter); alt.quests[4]=47; poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); offer(shooter); alt.divider={}; poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); offer(shooter); alt.divider=pally.guid; poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    // Actual packet evidence, not merely matching divider and quest in log.
+    clear(); alt.divider=shooter.guid; poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); intent.reset(); details(shooter,47); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); inbound(shooter,47); details(shooter,47); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); inbound(shooter,47); ticket(shooter,alt.guid,4); details(shooter,47); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); inbound(shooter,47); ticket(shooter,pally.guid); details(shooter,47); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); inbound(shooter,47); ticket(pally,alt.guid); details(shooter,47); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); inbound(shooter,47); ticket(shooter,alt.guid); details(shooter,60); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); offer(shooter); details(shooter,60); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines); // spell-like supersession
+    clear(); offer(shooter); offer(shooter,60); poll();
+    assert(sb.nativeCalls==1 && sb.nativeQuest==60 && alt.quests[0]==60);
+    clear(); offer(shooter);
+    WorldPacket bad(SMSG_QUESTGIVER_QUEST_DETAILS,0); packets.OnPacketSent(&sb,bad);
+    poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    for (uint16 op:{SMSG_QUEST_CONFIRM_ACCEPT,SMSG_QUESTGIVER_REQUEST_ITEMS,SMSG_GOSSIP_MESSAGE,SMSG_GOSSIP_COMPLETE})
+    {
+        clear(); offer(shooter); WorldPacket superseded(op,0); packets.OnPacketSent(&sb,superseded);
+        poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    }
+    clear(); offer(shooter); sessions.OnPlayerLogout(&shooter); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); offer(shooter); ProcessReady(Share::Clock::now()); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    ProcessReady(Share::Clock::now()+Share::OfferLifetime+std::chrono::seconds(1)); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    clear(); offer(shooter); sb.nativeAccept=false; poll(); poll();
+    assert(sb.nativeCalls==1 && !sb.nativeDeclines && alt.quests[0]==0); // no fabricated success
+    clear(); offer(shooter);
+    config.enabled=false; worldScript.OnAfterConfigLoad(true); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
+    config.enabled=true; worldScript.OnAfterConfigLoad(true);
+    // Bounded queue: overflow drops entire batch, not just newest evidence.
+    Share::Offers<ObjectGuid> bounded;
+    auto now=Share::Clock::now();
+    for (unsigned i=1;i<=Share::MaxOffers+1;++i) bounded.Observe({{i},{999},47,now});
+    auto [ready,overflow]=bounded.Ready(now+std::chrono::seconds(1));
+    assert(ready.empty() && overflow);
+    assert(!bounded.Claim({1},now+std::chrono::seconds(1)));
+    // Claim is revalidated after ready-list enumeration.
+    bounded.Observe({{1},{999},47,now});
+    auto [ids,lost]=bounded.Ready(now+std::chrono::seconds(1));
+    assert(ids.size()==1 && !lost);
+    bounded.Cancel({1});
+    assert(!bounded.Claim({1},now+std::chrono::seconds(1)));
+    std::cout<<"QFA.6 simulated genuine-share adapter: strategy/all/no, controller policy, native precedence, packet scope, eligibility/capacity, stale/competing offers, expiry, bounds and no retries passed\n";
+#endif
+}

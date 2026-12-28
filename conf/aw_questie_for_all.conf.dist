@@ -20,3 +20,15 @@ AWQuestieForAll.DevelopmentProbe = 0
 # Independent of AutoSync and DevelopmentProbe; requires Enabled and addon channels.
 # Enable on Bloodworks for protocol acceptance testing.
 AWQuestieForAll.Protocol.AlexieWoW = 0
+
+# QFA.6 automatic acceptance of genuine native party quest offers to bots.
+# no = module does not accept; strategy = bot has quest or accept all quests
+# non-combat strategy; all = regardless of those strategies.
+# Does not disable or change native core/Playerbots acceptance.
+# Genuine offers still pending after native grace and denied by policy
+# are declined through the native quest-share handler (including no).
+AWQuestieForAll.BotsAutoAcceptQuests = strategy
+
+# Permit a controller's AWQP session preference to override the realm
+# default for bots owned by their verified Playerbots manager.
+AWQuestieForAll.AllowQuestSharePolicyOverride = 1

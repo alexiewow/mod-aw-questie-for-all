@@ -563,6 +563,14 @@ namespace
                 }
                 if (req.type != AP::RequestType::Hello &&
                     (req.nonce != it->second.nonce || req.version != it->second.version)) continue;
+                auto const& waiting=it->second.request;
+                if (waiting)
+                {
+                    bool oldHandshake=waiting->type==AP::RequestType::Hello || waiting->type==AP::RequestType::Resync;
+                    bool newHandshake=req.type==AP::RequestType::Hello || req.type==AP::RequestType::Resync;
+                    if ((oldHandshake && !newHandshake) ||
+                        (waiting->type==AP::RequestType::Policy && req.type==AP::RequestType::Meta)) continue;
+                }
                 it->second.request = std::move(req);
             }
             // Round-robin global and per-recipient budgets. Only value data is
@@ -583,7 +591,20 @@ namespace
                     auto req = std::move(*s.request);
                     s.request.reset();
                     s.cooldown = 2;
-                    if (req.type == AP::RequestType::Meta)
+                    if (req.type == AP::RequestType::Policy)
+                    {
+                        namespace Share=AWQuestie::Sharing;
+                        auto realm=Share::Parse(sConfigMgr->GetOption<std::string>("AWQuestieForAll.BotsAutoAcceptQuests","strategy"));
+                        char const* status="disabled";
+                        if (realm && *realm!=Share::Mode::Default &&
+                            sConfigMgr->GetOption<bool>("AWQuestieForAll.AllowQuestSharePolicyOverride",true))
+                            status=Share::Preferences<ObjectGuid>::Set(guid,req.policy)?"ok":"capacity";
+                        // Session owner only. No bot/target GUID from client.
+                        SendAW(receiver,AP::WirePrefix(s.version)+"POLICY\t"+std::to_string(s.epoch)+"\t"+
+                            Share::Name(req.policy)+"\t"+status);
+                        --budget;
+                    }
+                    else if (req.type == AP::RequestType::Meta)
                     {
                         // Defer while a previous transaction is in flight;
                         // authorization is checked against live catalogue below.

@@ -1,5 +1,5 @@
 ## Interface: 30300
 ## Title: AWQuestieProbe
-## Notes: QFA.5b read-only catalogue diagnostics
-## Version: 2.0
+## Notes: QFA.6 read-only catalogue diagnostics
+## Version: 2.1
 AWQuestieProbe.lua

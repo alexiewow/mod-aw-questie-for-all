@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <type_traits>
 #include <vector>
 using uint8 = std::uint8_t;
 using uint16 = std::uint16_t;
@@ -25,11 +26,19 @@ enum { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, LANG_ADDON, LANG_UNIVERSAL,
     PLAYERHOOK_CAN_PLAYER_USE_CHAT, PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT,
     PLAYERHOOK_CAN_PLAYER_USE_GROUP_CHAT, PLAYERHOOK_CAN_PLAYER_USE_GUILD_CHAT,
     PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT, SERVERHOOK_ON_PACKET_SENT,
-    WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE };
+    WORLDHOOK_ON_AFTER_CONFIG_LOAD, WORLDHOOK_ON_UPDATE,
+    PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LOGOUT,
+    SMSG_QUEST_CONFIRM_ACCEPT, SMSG_QUESTGIVER_REQUEST_ITEMS, SMSG_GOSSIP_MESSAGE,
+    SMSG_GOSSIP_COMPLETE, CMSG_QUESTGIVER_ACCEPT_QUEST,
+    CMSG_PUSHQUESTTOPARTY, MSG_QUEST_PUSH_RESULT, SERVERHOOK_CAN_PACKET_RECEIVE,
+    QUEST_PARTY_MSG_SHARING_QUEST=0 };
+enum QuestShareMessages { QUEST_PARTY_MSG_DECLINE_QUEST=3 };
 constexpr int MAX_QUEST_LOG_SIZE = 25;
 struct WorldPacket
 {
     uint16 opcode = 0;
+    WorldPacket()=default;
+    WorldPacket(uint16 op,std::size_t) : opcode(op) {}
     std::vector<uint8> bytes;
     std::size_t pos = 0;
     ObjectGuid from{}, to{};
@@ -50,15 +59,63 @@ struct WorldPacket
             result |= static_cast<T>(bytes.at(pos++)) << (8*i);
         return result;
     }
+    WorldPacket& operator<<(ObjectGuid guid) { put(guid.value); return *this; }
+    WorldPacket& operator<<(uint32 value) { put(value); return *this; }
+    WorldPacket& operator<<(uint8 value) { put(value); return *this; }
     WorldPacket& operator>>(ObjectGuid& guid) { guid.value = read<std::uint64_t>(); return *this; }
     WorldPacket& operator>>(uint32& n) { n = read<uint32>(); return *this; }
+    WorldPacket& operator>>(uint8& n) { n = read<uint8>(); return *this; }
 };
+namespace WorldPackets::Quest
+{
+    struct QuestPushResultClient
+    {
+        WorldPacket packet;
+        ObjectGuid PlayerGuid{};
+        uint32 QuestId=0;
+        QuestShareMessages QuestShareMessage=QUEST_PARTY_MSG_DECLINE_QUEST;
+        explicit QuestPushResultClient(WorldPacket&& p) : packet(std::move(p)) {}
+        void Read()
+        {
+            assert(packet.opcode==MSG_QUEST_PUSH_RESULT && packet.size()==13);
+            uint8 message;
+            packet >> PlayerGuid >> QuestId >> message;
+            QuestShareMessage=static_cast<QuestShareMessages>(message);
+        }
+    };
+}
+struct Quest
+{
+    uint32 id=0,sourceItem=0;
+    uint32 GetSrcItemId() const { return sourceItem; }
+};
+struct ItemTemplate { uint32 SellPrice=0; };
+struct ObjectMgr
+{
+    std::map<uint32,Quest> quests;
+    std::map<uint32,ItemTemplate> items;
+    Quest const* GetQuestTemplate(uint32 id) const
+    { auto it=quests.find(id); return it==quests.end()?nullptr:&it->second; }
+    ItemTemplate const* GetItemTemplate(uint32 id) const
+    { auto it=items.find(id); return it==items.end()?nullptr:&it->second; }
+};
+inline ObjectMgr objectMgr;
+inline auto* sObjectMgr=&objectMgr;
 struct Player;
 struct WorldSession
 {
     Player* player{};
     bool headless{}, loading{}, logout{};
     int security = SEC_GAMEMASTER;
+    unsigned nativeCalls=0;
+    bool nativeAccept=true;
+    unsigned nativeDeclines=0;
+    ObjectGuid declinedSharer{};
+    uint32 declinedQuest=0;
+    void HandleQuestPushResult(WorldPackets::Quest::QuestPushResultClient& response);
+    ObjectGuid nativeSharer{};
+    uint32 nativeQuest=0;
+    void HandleQuestgiverAcceptQuestOpcode(WorldPacket& request);
     std::vector<WorldPacket> packets;
     Player* GetPlayer() const { return player; }
     bool IsHeadless() const { return headless; }
@@ -88,6 +145,14 @@ struct Player
     WorldSession* session;
     Group* group{};
     bool inWorld = true;
+    bool shareable=true, eligible=true, capacity=true, bind=false, interact=true;
+    int map=0;
+    bool IsInMap(Player const* p) const { return map==p->map; }
+    bool HasPendingBind() const { return bind; }
+    bool CanInteractWithQuestGiver(Player*) const { return interact; }
+    bool CanShareQuest(uint32) const { return shareable; }
+    bool CanTakeQuest(Quest const*,bool) const { return eligible; }
+    bool CanAddQuest(Quest const*,bool) const { return capacity; }
     std::array<uint32,MAX_QUEST_LOG_SIZE> quests{};
     Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
     ObjectGuid GetGUID() const { return guid; }
@@ -97,6 +162,23 @@ struct Player
     Group* GetGroup() const { return group; }
     uint32 GetQuestSlotQuestId(uint8 slot) const { return quests.at(slot); }
 };
+inline void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& request)
+{
+    ++nativeCalls;
+    uint32 unknown=1;
+    request >> nativeSharer >> nativeQuest >> unknown;
+    assert(request.opcode==CMSG_QUESTGIVER_ACCEPT_QUEST && unknown==0 && player->divider==nativeSharer);
+    if (!nativeAccept) return;
+    for (auto& id:player->quests)
+        if (!id) { id=nativeQuest; player->divider={}; return; }
+}
+struct WorldSessionMgr
+{
+    std::map<uint32,WorldSession*> sessions;
+    auto const& GetAllSessions() const { return sessions; }
+};
+inline WorldSessionMgr sessionMgr;
+inline auto* sWorldSessionMgr=&sessionMgr;
 namespace ObjectAccessor
 {
     inline std::map<ObjectGuid, Player*> players;
@@ -106,15 +188,38 @@ namespace ObjectAccessor
         return i != players.end() ? i->second : nullptr;
     }
 }
+inline void WorldSession::HandleQuestPushResult(WorldPackets::Quest::QuestPushResultClient& response)
+{
+    ++nativeDeclines;
+    declinedSharer=response.PlayerGuid;
+    declinedQuest=response.QuestId;
+    assert(response.QuestShareMessage==QUEST_PARTY_MSG_DECLINE_QUEST);
+    // Same conditional notification/clear as the pinned native handler.
+    if (player->divider==response.PlayerGuid)
+        if (auto* sharer=ObjectAccessor::FindPlayer(response.PlayerGuid))
+        {
+            WorldPacket result(MSG_QUEST_PUSH_RESULT,9);
+            result << player->guid << uint8(response.QuestShareMessage);
+            sharer->session->SendPacket(&result);
+            player->divider={};
+        }
+}
 struct Config
 {
-    bool enabled = true, probe = true, awqp = false;
+    bool enabled = true, probe = true, awqp = false, shareOverride=true;
+    std::string shareMode="strategy";
     template<class T> T GetOption(char const* key, T fallback) const
     {
-        if (std::string_view(key) == "AWQuestieForAll.Enabled") return enabled;
-        if (std::string_view(key) == "AWQuestieForAll.DevelopmentProbe") return probe;
-        if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
-        return fallback;
+        if constexpr (std::is_same_v<T,std::string>)
+            return std::string_view(key)=="AWQuestieForAll.BotsAutoAcceptQuests"?shareMode:fallback;
+        else
+        {
+            if (std::string_view(key) == "AWQuestieForAll.Enabled") return enabled;
+            if (std::string_view(key) == "AWQuestieForAll.DevelopmentProbe") return probe;
+            if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
+            if (std::string_view(key)=="AWQuestieForAll.AllowQuestSharePolicyOverride") return shareOverride;
+            return fallback;
+        }
     }
 };
 inline Config config;
@@ -143,6 +248,8 @@ struct PlayerScript
 {
     PlayerScript(char const*, std::initializer_list<int>) {}
     virtual ~PlayerScript() = default;
+    virtual void OnPlayerLogin(Player*) {}
+    virtual void OnPlayerLogout(Player*) {}
     virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&) { return true; }
     virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Player*) { return true; }
     virtual bool OnPlayerCanUseChat(Player*, uint32, uint32, std::string&, Group*) { return true; }
@@ -154,6 +261,7 @@ struct ServerScript
     ServerScript(char const*, std::initializer_list<int>) {}
     virtual ~ServerScript() = default;
     virtual void OnPacketSent(WorldSession*, WorldPacket const&) {}
+    virtual bool CanPacketReceive(WorldSession*, WorldPacket const&) { return true; }
 };
 struct WorldScript
 {

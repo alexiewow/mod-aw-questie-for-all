@@ -1,4 +1,5 @@
 #pragma once
+#include "AWQuestieSharePolicy.h"
 // QFA.5a: bounded read-only transport; no mutation requests.
 #include <algorithm>
 #include <charconv>
@@ -19,8 +20,8 @@ namespace AWQuestie::Protocol
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
     inline std::string WirePrefix(unsigned version)
     { return version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
-    enum class RequestType { Hello, Resync, Meta };
-    struct Request { RequestType type; std::string nonce; unsigned version = 1; std::uint32_t quest = 0; };
+    enum class RequestType { Hello, Resync, Meta, Policy };
+    struct Request { RequestType type; std::string nonce; unsigned version = 1; std::uint32_t quest = 0; Sharing::Mode policy = Sharing::Mode::Default; };
     inline std::optional<Request> Parse(std::string_view msg)
     {
         unsigned version = msg.starts_with("AWQ\t2\t") ? 2 : 1;
@@ -30,8 +31,19 @@ namespace AWQuestie::Protocol
         if (msg.starts_with("HELLO\t")) { type = RequestType::Hello; msg.remove_prefix(6); }
         else if (msg.starts_with("RESYNC\t")) { type = RequestType::Resync; msg.remove_prefix(7); }
         else if (version == 2 && msg.starts_with("META\t")) { type = RequestType::Meta; msg.remove_prefix(5); }
+        else if (version == 2 && msg.starts_with("POLICY\t")) { type = RequestType::Policy; msg.remove_prefix(7); }
         else return {};
         std::uint32_t quest = 0;
+        Sharing::Mode policy=Sharing::Mode::Default;
+        if (type == RequestType::Policy)
+        {
+            auto tab=msg.find('\t');
+            if (tab==std::string_view::npos) return {};
+            auto mode=Sharing::Parse(msg.substr(tab+1));
+            if (!mode) return {};
+            policy=*mode;
+            msg=msg.substr(0,tab);
+        }
         if (type == RequestType::Meta)
         {
             auto tab = msg.find('\t');
@@ -45,7 +57,7 @@ namespace AWQuestie::Protocol
         for (char c : msg)
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_')) return {};
-        return Request{type, std::string(msg), version, quest};
+        return Request{type, std::string(msg), version, quest, policy};
     }
     template<class Guid> struct Inbox
     {
@@ -62,8 +74,13 @@ namespace AWQuestie::Protocol
         {
             std::lock_guard lock(mutex);
             auto it = pending.find(guid);
-            if (it != pending.end() && it->second.type != RequestType::Meta && req.type == RequestType::Meta)
-                return;
+            if (it != pending.end())
+            {
+                bool oldHandshake=it->second.type==RequestType::Hello || it->second.type==RequestType::Resync;
+                bool newHandshake=req.type==RequestType::Hello || req.type==RequestType::Resync;
+                if ((oldHandshake && !newHandshake) ||
+                    (it->second.type==RequestType::Policy && req.type==RequestType::Meta)) return;
+            }
             if (pending.size() < MaxPending || it != pending.end())
                 pending.insert_or_assign(guid, std::move(req));
         }

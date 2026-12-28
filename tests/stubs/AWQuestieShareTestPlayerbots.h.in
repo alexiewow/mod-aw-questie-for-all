@@ -1,0 +1,29 @@
+#pragma once
+#include "AWQuestieProbeCore.h"
+enum BotState { BOT_STATE_NON_COMBAT };
+struct PlayerbotAI
+{
+    Player* bot;
+    bool quest=false,all=false;
+    Player* GetBot() { return bot; }
+    bool HasStrategy(std::string name,BotState) { return name=="quest"?quest:(name=="accept all quests" && all); }
+};
+struct PlayerbotMgr
+{
+    Player* controller;
+    std::map<ObjectGuid,Player*> bots;
+    Player* GetMaster() const { return controller; }
+    Player* GetPlayerBot(ObjectGuid guid) const
+    { auto it=bots.find(guid); return it==bots.end()?nullptr:it->second; }
+};
+struct PlayerbotsMgr
+{
+    std::map<ObjectGuid,PlayerbotMgr*> managers;
+    std::map<ObjectGuid,PlayerbotAI*> ais;
+    PlayerbotAI* GetPlayerbotAI(Player* p)
+    { auto it=ais.find(p->GetGUID()); return it==ais.end()?nullptr:it->second; }
+    PlayerbotMgr* GetPlayerbotMgr(Player* p)
+    { auto it=managers.find(p->GetGUID()); return it==managers.end()?nullptr:it->second; }
+};
+inline PlayerbotsMgr playerbotsMgr;
+#define sPlayerbotsMgr playerbotsMgr

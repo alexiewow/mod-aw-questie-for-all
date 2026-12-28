@@ -37,6 +37,13 @@ r("2\tCHUNK\t2\t2\t1\tQ2:62="..q2.."|")
 assert(p.seq==1 and p.rows["Q2:62"]==q1)
 r("2\tEND\t2\t2\t1")
 assert(p.seq==2 and p.rows["Q2:62"]==q2)
+SlashCmdList.AWQUESTIEPROBE("policy all")
+assert(sent[#sent][2]=="2\tPOLICY\t"..p.nonce.."\tall")
+r("2\tPOLICY\t2\tall\tok")
+assert(p.valid and p.seq==2)
+local count=#sent
+SlashCmdList.AWQUESTIEPROBE("policy all 2")
+assert(#sent==count)
 SlashCmdList.AWQUESTIEPROBE("meta 62")
 assert(sent[#sent][2]=="2\tMETA\t"..p.nonce.."\t62")
 -- 11 fields: empty area/completion/reward fields

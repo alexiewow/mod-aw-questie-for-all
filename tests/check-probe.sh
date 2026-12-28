@@ -10,3 +10,5 @@ for header in Chat Config Group Log ObjectAccessor Player PlayerScript ScriptMgr
 done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/probe.cpp.in" -o "$tmp/test"
 "$tmp/test"
+# QFA.6 native-offer and policy adapter, both standalone and with simulated Playerbots.
+bash "$module/tests/check-share.sh"
