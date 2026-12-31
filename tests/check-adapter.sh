@@ -13,6 +13,8 @@ build_run() {
     "$tmp/test"
 }
 build_run
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -x c++ "$module/tests/metadata-cache.cpp.in" -o "$tmp/metadata-cache"
+"$tmp/metadata-cache"
 # Compile all projections against the simulated standalone core.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/collector.cpp.in" -o "$tmp/collector"
 "$tmp/collector"
