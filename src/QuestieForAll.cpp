@@ -1,5 +1,6 @@
 #include "AWQuestieWire.h"
 #include "AWQuestieProtocol.h"
+#include "AWQuestieMetadataCache.h"
 #include "AWQuestieAbandon.h"
 #include "AWQuestieBotAccess.h"
 #if AWQ_PLAYERBOTS_API
@@ -27,6 +28,7 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -413,10 +415,13 @@ namespace
         return label;
     }
 
-    std::string QuestMetadata(AWQuestie::QuestState const& state, int locale)
+    namespace Meta=AWQuestie::Metadata;
+    Meta::Cache metadataCache;
+    // Config callbacks only signal; the world poll owns the cache.
+    std::atomic<bool> metadataInvalidation{false};
+
+    std::string BuildQuestMetadata(AWQuestie::QuestState const& state, int locale, Quest const* q)
     {
-        auto const* q = sObjectMgr->GetQuestTemplate(state.id);
-        if (!q) return {};
         auto const* loc = sObjectMgr->GetQuestLocale(state.id);
         auto field = [&](std::string const& base, std::vector<std::string> QuestLocale::* member, std::size_t max)
         { return BoundedHex(Localized(base, loc ? &(loc->*member) : nullptr, locale), max); };
@@ -432,6 +437,24 @@ namespace
             row += ";"+std::to_string(static_cast<unsigned>(c.kind))+","+std::to_string(c.slot)+","+
                 std::to_string(c.target)+","+BoundedHex(ConditionLabel(*q, loc, c, locale), 160);
         return row;
+    }
+
+    std::string QuestMetadata(AWQuestie::QuestState const& state, int locale)
+    {
+        // Authorisation remains in BuildAWView, before reaching this cache.
+        // The template must still exist even when a cached row is available.
+        auto const* q = sObjectMgr->GetQuestTemplate(state.id);
+        if (!q) return {};
+        // Only static fields used by the v2 serializer, not raw progress.
+        // If template objective identities change, do not reuse old labels.
+        std::string schema = std::to_string(q->GetType())+","+
+            std::to_string(q->GetQuestMethod())+","+
+            (state.repeatable ? "1" : "0")+","+(state.seasonal ? "1" : "0");
+        for (auto const& c : state.conditions)
+            schema += ";"+std::to_string(static_cast<unsigned>(c.kind))+","+
+                std::to_string(c.slot)+","+std::to_string(c.target);
+        return metadataCache.Get({state.id,locale,2},std::move(schema),
+            [&]{return BuildQuestMetadata(state,locale,q);});
     }
 
     namespace Abandon=AWQuestie::Abandon;
@@ -907,6 +930,7 @@ namespace
         uint32 quest;
         bool native = false;
         bool catalogue = false;
+        bool cache = false;
     };
 
     std::mutex inspectMutex;
@@ -916,6 +940,12 @@ namespace
     {
         std::lock_guard<std::mutex> guard(inspectMutex);
         pendingInspections.insert_or_assign(receiver, InspectRequest{bot, quest, native, catalogue});
+    }
+
+    void RequestCacheInspect(ObjectGuid receiver)
+    {
+        std::lock_guard<std::mutex> guard(inspectMutex);
+        pendingInspections.insert_or_assign(receiver, InspectRequest{{},0,false,false,true});
     }
 
     template<class T>
@@ -1007,6 +1037,14 @@ namespace
                 continue;
 
             ChatHandler trace(receiver->GetSession());
+            if (request.cache)
+            {
+                auto const& stats=metadataCache.Stats();
+                trace.PSendSysMessage("QFA.9a metadata cache: entries={} payload-bytes={} hits={} misses={} evictions={} expired={} invalidations={}",
+                    metadataCache.Size(),metadataCache.PayloadBytes(),stats.hits,stats.misses,
+                    stats.evictions,stats.expired,stats.invalidations);
+                continue;
+            }
             bool active = AutoEnabled();
             bool addon = sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL);
             trace.PSendSysMessage("QP.4 world tick: {} auto={} addon={} session-map={} accessor={} ready={} loading={} logout={}",
@@ -1118,6 +1156,9 @@ namespace
 
         void OnAfterConfigLoad(bool reload) override
         {
+            if (reload) metadataInvalidation.store(true);
+            LOG_INFO("module", "AWQuestieForAll QFA.9a v1.0 {} - shared metadata cache: {} entries, {} payload bytes, {} second lifetime",
+                reload ? "reloaded" : "initialised",Meta::MaxEntries,Meta::MaxPayloadBytes,Meta::Lifetime.count());
             LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}",
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
                 AutoEnabled() ? "enabled" : "disabled");
@@ -1147,6 +1188,7 @@ namespace
                 return;
             }
             remaining = 1000; // coalesce slow ticks; never run a catch-up burst
+            if (metadataInvalidation.exchange(false)) metadataCache.Clear();
             RunInspections();
             awStreams.Poll();
             bool active = AutoEnabled();
@@ -1260,6 +1302,7 @@ namespace
                 { "inspect", Inspect, SEC_GAMEMASTER, Console::No },
                 { "state", NativeState, SEC_GAMEMASTER, Console::No },
                 { "catalogue", Catalogue, SEC_GAMEMASTER, Console::No },
+                { "cache", CacheStatus, SEC_GAMEMASTER, Console::No },
                 { "show",   Show,   SEC_GAMEMASTER, Console::No },
                 { "update", Update, SEC_GAMEMASTER, Console::No },
                 { "remove", Remove, SEC_GAMEMASTER, Console::No }
@@ -1353,6 +1396,15 @@ namespace
             }
             RequestInspect(receiver->GetGUID(), source->GetGUID(), id, true);
             handler->SendSysMessage("QFA.4 native state inspection queued.");
+            return true;
+        }
+
+        static bool CacheStatus(ChatHandler* handler)
+        {
+            auto* receiver = NativeReceiver(handler);
+            if (!receiver) return true;
+            RequestCacheInspect(receiver->GetGUID());
+            handler->SendSysMessage("QFA.9a metadata cache inspection queued.");
             return true;
         }
 

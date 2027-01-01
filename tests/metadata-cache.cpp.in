@@ -1,0 +1,44 @@
+#include "../src/AWQuestieMetadataCache.h"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    using namespace AWQuestie::Metadata;
+    using namespace std::chrono_literals;
+    Cache cache(2,40,10s);
+    Clock::time_point t{};
+    unsigned builds=0;
+    auto build=[&]{++builds; return std::string("metadata");};
+    auto get=[&](Key key,std::string schema,Clock::time_point at)
+    {return cache.Get(key,std::move(schema),build,at);};
+    Key a{62,0,2},b{62,2,2},c{62,0,3};
+    assert(get(a,"same",t)=="metadata");
+    assert(get(a,"same",t+1s)=="metadata" && builds==1);
+    assert(get(b,"same",t+2s)=="metadata" && builds==2); // locale
+    assert(get(a,"same",t+3s)=="metadata" && builds==2);
+    assert(get(c,"same",t+4s)=="metadata" && builds==3); // format, evicts b
+    assert(cache.Size()==2 && cache.Stats().evictions==1);
+    assert(get(b,"same",t+5s)=="metadata" && builds==4);
+    // Changed static schema forces a rebuild, even in same generation.
+    assert(get(b,"changed",t+6s)=="metadata" && builds==5);
+    assert(get(b,"changed",t+15s)=="metadata" && builds==5);
+    assert(get(b,"changed",t+16s)=="metadata" && builds==6);
+    assert(cache.Stats().expired==1); // hits never extend the hard lifetime
+    auto hits=cache.Stats().hits;
+    cache.Clear();
+    assert(cache.Size()==0 && cache.PayloadBytes()==0 && cache.Stats().invalidations==1 && cache.Stats().hits==hits);
+    assert(get(b,"same",t+17s)=="metadata" && builds==7);
+    Cache small(8,10,10s);
+    assert(small.Get(a,"x",build,t)=="metadata" && small.PayloadBytes()==9);
+    assert(small.Get(b,"x",build,t)=="metadata" && small.Size()==1 && small.Stats().evictions==1);
+    auto huge=[] {return std::string(20,'x');};
+    assert(small.Get(c,"x",huge,t).size()==20 && small.Size()==1);
+    unsigned misses=0;
+    auto empty=[&]{++misses; return std::string{};};
+    assert(small.Get(c,"x",empty,t).empty() && small.Get(c,"x",empty,t).empty() && misses==2);
+    assert(small.Size()==1 && small.PayloadBytes()==9);
+    Cache disabled(0,0,10s);
+    assert(disabled.Get(a,"x",build,t)=="metadata" && disabled.Size()==0);
+    std::cout<<"QFA.9a metadata cache: reuse, locale/format isolation, LRU, byte bound, schema change, expiry, clear and uncached failures passed\n";
+}

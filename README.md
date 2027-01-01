@@ -1008,3 +1008,51 @@ solved. No upstream patches are introduced.
    Confirm only the eligible targeted bots lose the holding. Automated
    tests additionally exercise stale identity, replay, native rejection,
    scope changes, invalid policy, mixed batches and concurrent requesters.
+
+## QFA.9a — shared static quest metadata cache
+
+AWQP v2 selected metadata now uses a single world-thread, lazy, in-memory
+cache across viewers. No client, wire format, permission, or configuration
+changes are required. The legacy Questie projection and AWQP v1 remain
+unchanged. The cache is keyed by quest ID, requesting locale and wire-format
+version; static objective identities are compared before reuse. A record is
+built from ObjectMgr quest/entity definitions and localised text (base fallback)
+only on a miss. Keep raw quest substitution tokens. Never store player
+progress, quest ownership, session pointers, or permission decisions in it.
+A live eligible holding and an extant quest template are still required
+before metadata can be returned, including for a warm record.
+
+The initial limits are 2048 definitions and 8 MiB of serialized row plus
+schema bytes (not total allocator overhead). Evict least-recently-used entries
+as needed; oversize records and missing definitions are not retained.
+Absolute 60-second expiry on access is independent of hits and is a conservative
+fallback for native quest/entity/locale data reloads: the module does not assume
+that every reload exposes an invalidation hook. Configuration reload signals an
+immediate cache clear on the next world poll; restart clears all state. Existing
+v2 clients may retain previously fetched text until their own resync or new
+metadata delivery. Explicit metadata generations and batch transport are
+deferred to QFA.9b. No new requests, throttling or transfer limits are introduced.
+
+GM-only `.awqp cache` reports entries, payload bytes, cumulative hits/misses,
+LRU evictions, accessed expirations and invalidations on the world poll.
+Counters survive cache clear but reset at worldserver restart. They measure
+server lookups, not requests on the network (the existing selected metadata row
+is evaluated each poll). Cache capacity and expiry are implementation defaults;
+revisit only if measurements show a need.
+
+### QFA.9a acceptance
+
+- Run the standard adapter, probe and wire checks. The adapter check now
+  exercises bounded LRU, absolute expiry, clear, schema changes, missing
+  definitions, locale/format separation, reuse across viewers, and unchanged
+  AWQP v1/v2 scope and live counters.
+- Build/restart on Bloodworks; confirm the QFA.9a startup line.
+- With AWQuestieProbe or QuestieLog, retrieve metadata for a current party
+  holding. Repeat for another same-locale viewer; `.awqp cache` should show
+  hits and not create another entry for the same definition.
+- Change live objective progress; the existing catalogue updates normally.
+  A warm definition must not authorise an unrelated or withdrawn quest.
+- Reload worldserver configuration and check invalidations increase.
+  Existing selected metadata can repopulate immediately on the same poll.
+  A full restart should start cold.
+- QFA.9a does not yet eliminate the v2 client single-quest request pacing.

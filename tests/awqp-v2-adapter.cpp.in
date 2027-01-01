@@ -41,6 +41,34 @@ int main()
     assert(!BuildAWView(&a,2,99).metaEligible);
     assert(BuildAWView(&c,2,62).records.at("T62").find(AP::Hex("Prowler"))!=std::string::npos);
     assert(view.records.at("Q1:62").find(";0,0,118,8,0,0,R;3,0,772,8,0,0,R")!=std::string::npos);
+    // Same language/quest across different viewers shares one record;
+    // changed counters affect Q rows but never cache identity or T payload.
+    assert(metadataCache.Stats().misses==2 && metadataCache.Size()==2);
+    sc.locale=sa.locale;
+    auto shared=BuildAWView(&c,2,62);
+    assert(shared.records.at("T62")==meta && metadataCache.Stats().hits==1);
+    b.status[62].CreatureOrGOCount[0]=3;
+    auto changed=BuildAWView(&a,2,62);
+    assert(changed.records.at("T62")==meta && changed.records.at("Q2:62")!=view.records.at("Q2:62"));
+    assert(metadataCache.Stats().hits==2);
+    b.status[62].CreatureOrGOCount[0]=0;
+    // Warm metadata never authorises an unrelated quest or withdrawn holding.
+    assert(BuildAWView(&d,2,99).metaEligible);
+    assert(!BuildAWView(&a,2,99).metaEligible);
+    assert(metadataCache.Stats().misses==3);
+    // No v1 metadata access.
+    assert(!BuildAWView(&a,1,62).metaEligible && metadataCache.Stats().hits==2);
+    // Config reload signals the world thread and rebuilds changed text.
+    AWQuestieForAllWorld cacheWorld;
+    objectMgr.locales[62].Details[2]="Revised details";
+    cacheWorld.OnAfterConfigLoad(true);
+    cacheWorld.OnUpdate(1000);
+    assert(metadataCache.Size()==0 && metadataCache.Stats().invalidations==1);
+    assert(BuildAWView(&a,2,62).records.at("T62").find(AP::Hex("Revised details"))!=std::string::npos);
+    objectMgr.locales[62].Details[2]="Détails | =";
+    cacheWorld.OnAfterConfigLoad(true);
+    cacheWorld.OnUpdate(1000);
+
     assert(!AP::Parse("AWQ\t1\tMETA\ta\t62"));
     assert(AP::Parse("AWQ\t2\tMETA\ta\t62")->quest==62);
     for (auto s:{"AWQ\t2\tMETA\ta\t0","AWQ\t2\tMETA\ta\t4294967296","AWQ\t2\tMETA\ta\t62\tno","AWQ\t2\tMETA\t\t62"})
