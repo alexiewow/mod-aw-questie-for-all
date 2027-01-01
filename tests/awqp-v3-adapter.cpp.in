@@ -1,0 +1,75 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    auto has=[](std::string const& s,std::string const& x){return s.find(x)!=std::string::npos;};
+    for (auto invalid:{"AWQ\t2\tMETA_BATCH\tn\t1\t1\tPARTY_ONLY","AWQ\t3\tMETA_BATCH\tn\t0\t1\tPARTY_ONLY",
+        "AWQ\t3\tMETA_BATCH\tn\t1\t0\tPARTY_ONLY","AWQ\t3\tMETA_BATCH\tn\t1\t1\tIDS\t0",
+        "AWQ\t3\tMETA_BATCH\tn\t1\t1\tIDS\t1,","AWQ\t3\tMETA_BATCH\tn\t1\t1\tIDS\t4294967296",
+        "AWQ\t3\tMETA_BATCH\tn\t1\t1\tPARTY_ONLY\t42","AWQ\t3\tMETA\tn\t42"})
+        assert(!AP::Parse(invalid));
+    auto parsed=AP::Parse("AWQ\t3\tMETA_BATCH\tn\t1\t1\tIDS\t62,62,76");
+    assert(parsed && parsed->ids.size()==2 && parsed->epoch==1 && parsed->operation==1);
+
+    config.awqp=true; config.automatic=false;
+    WorldSession sa,sb,sc,sd,se,sf;
+    Player a(1,&sa),b(2,&sb),c(3,&sc),d(4,&sd),e(5,&se),f(6,&sf);
+    Group g; g.members={{1,"a"},{2,"b"},{3,"c"},{4,"d"},{5,"e"}};
+    a.group=b.group=c.group=d.group=e.group=&g;
+    sb.headless=sc.headless=sd.headless=se.headless=true; sa.security=SEC_GAMEMASTER;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d},{5,&e},{6,&f}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd},{5,&se},{6,&sf}};
+    Quest q;
+    q.title="Quest";q.details=std::string(1024,'x');q.flags=QUEST_SPECIAL_FLAGS_KILL;
+    q.RequiredNpcOrGo={118,0,0,0};q.RequiredNpcOrGoCount={8,0,0,0};
+    objectMgr.creatures[118]={"Prowler"};
+    for (unsigned i=1;i<=125;++i)
+    {
+        objectMgr.quests[i]=q;
+        Player* player=(&a);
+        switch ((i-1)/25) {case 1: player=&b; break; case 2: player=&c; break; case 3: player=&d; break; case 4: player=&e; break;}
+        player->quests[(i-1)%25]=i; player->status[i]=QUEST_STATUS_INCOMPLETE;
+    }
+    objectMgr.quests[999]=q; f.quests[0]=999; f.status[999]=QUEST_STATUS_INCOMPLETE;
+    AWQuestieForAllWorld ws;
+    auto poll=[&]{ws.OnUpdate(1000);};
+    auto send=[&](std::string const& x){auto p=AP::Parse(x);assert(p);AP::Inbox<ObjectGuid>::Push(1,*p);poll();};
+    auto take=[&]{std::string out;for(auto const& p:sa.packets){
+        assert(p.from==1 && p.to==1 && p.wire.size()<=240);out+=p.wire+"\n";
+    }sa.packets.clear();return out;};
+    ws.OnAfterConfigLoad(false);
+    send("AWQ\t3\tHELLO\tn");auto initial=take();
+    assert(has(initial,"AWQ\t3\tWELCOME\tn\t1\t2"));
+    // Full catalogue may span multiple ordinary ticks.
+    for (int i=0;i<20;++i){poll();initial+=take();}
+    assert(has(initial,"AWQ\t3\tEND\t1\t1\t"));
+    send("AWQ\t3\tMETA_BATCH\tn\t1\t1\tPARTY_ONLY");auto big=take();
+    assert(has(big,"META_BEGIN\t1\t1\t2\t100") && has(big,"META_ROW\t1\t1\t26\tok\t")
+        && has(big,"META_ROW\t1\t1\t125\tok\t") && has(big,"META_DONE\t1\t1\t100"));
+    assert(big.size()>81920 && metadataCache.Size()==100 && metadataCache.Stats().misses==100);
+    assert(!has(big,"META_ROW\t1\t1\t1\t"));
+    b.status[26].CreatureOrGOCount[0]=2;
+    send("AWQ\t3\tMETA_BATCH\tn\t1\t2\tIDS\t26,26,999,1");auto mixed=take();
+    assert(has(mixed,"META_ROW\t1\t2\t26\tok\t") && has(mixed,"META_ROW\t1\t2\t999\tdenied\t0")
+        && has(mixed,"META_DONE\t1\t2\t3") && has(mixed,"AWQ\t3\tCHUNK\t1\t2\t"));
+    assert(metadataCache.Stats().hits==1 && metadataCache.Size()==101);
+    send("AWQ\t3\tMETA_BATCH\tn\t1\t2\tPARTY_ONLY");assert(has(take(),"META_ERROR\t1\t2\tstale"));
+    // Leaving clears old batch scope, does not serve formerly held records.
+    e.group=nullptr;g.members.pop_back();
+    send("AWQ\t3\tMETA_BATCH\tn\t1\t3\tIDS\t125");auto reset=take();
+    assert(has(reset,"WELCOME\tn\t2\t2") && !has(reset,"META_ROW"));
+    for(int i=0;i<20;++i){poll();take();}
+    send("AWQ\t3\tMETA_BATCH\tn\t2\t4\tIDS\t125");assert(has(take(),"META_ROW\t2\t4\t125\tdenied\t0"));
+    config.cacheSize=0;config.cacheExpire=0;ws.OnAfterConfigLoad(true);poll();
+    assert(metadataCache.Size()==0 && metadataCache.Capacity()==0 && metadataCache.ExpireAfter()==Meta::Clock::duration::zero());
+    assert(has(take(),"WELCOME\tn\t3\t3"));
+    for(int i=0;i<20;++i){poll();take();}
+    send("AWQ\t3\tMETA_BATCH\tn\t3\t5\tIDS\t26");
+    assert(has(take(),"META_ROW\t3\t5\t26\tok") && metadataCache.Size()==0);
+    RequestCacheInspect(1,true);poll();
+    assert(has(take(),"WELCOME\tn\t4\t4"));
+    assert(batchRequests==4 && batchRecords==105 && batchWireBytes>81920);
+    std::cout<<"QFA.9b v3 batch adapter: 100 party-only definitions in one request, mixed dedup/denial, warm cache, progress, replay, scope, config and GM invalidation passed\n";
+}

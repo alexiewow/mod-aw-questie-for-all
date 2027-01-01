@@ -1,11 +1,12 @@
 -- Standalone diagnostic receiver (Lua 5.1 / WoW 3.3.5a).
 -- Never consult Questie. Only explicit confirmed abandonment requests.
-local P = { rows = {}, valid = false, seq = 0, tries = 0 }
+local P = { rows = {}, valid = false, seq = 0, tries = 0, version=2, metadata={} }
 AWQuestieCatalogueProbe = P
 local MAX_CHUNKS, MAX_BYTES = 512, 81920
 local function say(s) print("AWQ: " .. s) end
 local function invalidate()
     P.rows, P.valid, P.assembly, P.operation = {}, false, nil, nil
+    P.batch, P.metadata = nil, {}
 end
 local function nonce()
     P.serial = (P.serial or 0) + 1
@@ -18,7 +19,7 @@ local function hello(manual)
     invalidate()
     P.nonce, P.epoch, P.seq, P.retry = nonce(), nil, 0, false
     P.last = GetTime()
-    SendAddonMessage("AWQ", "2\tHELLO\t" .. P.nonce .. "\tABANDON", "WHISPER", UnitName("player"))
+    SendAddonMessage("AWQ", P.version.."\tHELLO\t" .. P.nonce .. "\tABANDON", "WHISPER", UnitName("player"))
 end
 local function recover()
     invalidate()
@@ -178,16 +179,98 @@ local function apply(a)
     if members<1 or members>5 or quests>125 or metas>1 or removals>125 then return nil end
     return rows
 end
-function P.Receive(prefix, msg, channel, sender)
-    if prefix ~= "AWQ" or channel ~= "WHISPER" or sender ~= UnitName("player") or #msg > 236 then return end
-    local n,e = msg:match("^2\tWELCOME\t([%w_-]+)\t(%d+)$")
-    if n then
-        if n ~= P.nonce or #e > 20 or e == "0" or not newer(e,P.epoch) then return end
-        invalidate()
-        P.epoch, P.seq, P.last, P.retry = e, 0, GetTime(), false
+local function batchFail(reason)
+    P.batch=nil
+    say("Metadata batch failed: "..reason)
+end
+local function batchReceive(kind,rest)
+    local id,tail=rest:match("^(%d+)\t(.*)$")
+    local b=P.batch
+    if not b or b.id~=id then return end
+    b.last=GetTime()
+    if kind=="META_ERROR" then batchFail(tail); return end
+    if kind=="META_BEGIN" then
+        local gen,n=tail:match("^(%d+)\t(%d+)$")
+        n=uint(n,125)
+        if gen~=P.generation or not n or b.count then batchFail("invalid begin"); return end
+        b.count=n; return
+    end
+    if not b.count then batchFail("missing begin"); return end
+    if kind=="META_DONE" then
+        if b.row or uint(tail,125)~=b.count or b.finished~=b.count then batchFail("incomplete batch"); return end
+        if b.expected then
+            for q in pairs(b.expected) do if not b.seen[q] then batchFail("missing requested quest"); return end end
+        end
+        say("Metadata batch "..id..": "..b.finished.." records, "..b.ok.." ready, "..(b.finished-b.ok).." unavailable")
+        P.batch=nil
         return
     end
-    local kind, epoch, rest = msg:match("^2\t([A-Z_]+)\t(%d+)\t?(.*)$")
+    local q,data=tail:match("^(%d+)\t(.*)$")
+    if not uint(q,4294967295) or q=="0" or (b.expected and not b.expected[q]) then batchFail("invalid quest"); return end
+    if kind=="META_ROW" then
+        local status,n=data:match("^([a-z]+)\t(%d+)$")
+        n=uint(n,MAX_CHUNKS)
+        if b.row or b.seen[q] or b.finished>=b.count or not n or
+            not (status=="ok" and n>0 or (status=="denied" or status=="unavailable") and n==0) then
+            batchFail("invalid row"); return
+        end
+        b.row={id=q,status=status,count=n,parts={},bytes=0}
+    elseif kind=="META_CHUNK" then
+        local idx,part=data:match("^(%d+)\t(.*)$")
+        idx=uint(idx,MAX_CHUNKS)
+        local row=b.row
+        if not row or row.id~=q or not idx or idx~=#row.parts+1 or idx>row.count or #part<1 or #part>160
+            or row.bytes+#part>MAX_BYTES then batchFail("invalid chunk"); return end
+        row.parts[idx]=part;row.bytes=row.bytes+#part
+    elseif kind=="META_END" then
+        local row=b.row
+        if not row or row.id~=q or uint(data,MAX_CHUNKS)~=row.count or #row.parts~=row.count then batchFail("invalid end"); return end
+        if row.status=="ok" then
+            local value=table.concat(row.parts)
+            if not metarow(value) then batchFail("invalid metadata"); return end
+            P.metadata[q]=value
+            b.ok=b.ok+1
+        else
+            P.metadata[q]=nil
+            say("Metadata "..q..": "..row.status)
+        end
+        b.seen[q]=true; b.finished=b.finished+1;b.row=nil
+    end
+end
+
+local function requestBatch(mode,ids)
+    if P.version~=3 or not P.valid or not P.generation then say("Select /awq v3 and wait for baseline"); return end
+    if P.batch then say("Metadata batch pending"); return end
+    local expected
+    if mode=="IDS" then
+        expected={}
+        if not ids or ids=="" then say("Supply comma-separated quest IDs"); return end
+        for _,id in ipairs(split(ids,",")) do
+            if not id:match("^[1-9]%d*$") or not uint(id,4294967295) then say("Invalid quest ID"); return end
+            expected[id]=true
+        end
+    end
+    P.batchSerial=(P.batchSerial or 0)+1
+    local id=tostring(P.batchSerial)
+    local msg="3\tMETA_BATCH\t"..P.nonce.."\t"..P.epoch.."\t"..id.."\t"..mode..(ids and "\t"..ids or "")
+    if #msg>236 then say("Request too large; use party mode or fewer IDs"); return end
+    P.batch={id=id,seen={},expected=expected,finished=0,ok=0,last=GetTime()}
+    SendAddonMessage("AWQ",msg,"WHISPER",UnitName("player"))
+end
+
+function P.Receive(prefix, msg, channel, sender)
+    if prefix ~= "AWQ" or channel ~= "WHISPER" or sender ~= UnitName("player") or #msg > 236 then return end
+    local n,e,gen
+    if P.version==3 then n,e,gen=msg:match("^3\tWELCOME\t([%w_-]+)\t(%d+)\t(%d+)$")
+    else n,e=msg:match("^2\tWELCOME\t([%w_-]+)\t(%d+)$") end
+    if n then
+        if P.version==3 and not decimal(gen) then return end
+        if n ~= P.nonce or #e > 20 or e == "0" or not newer(e,P.epoch) then return end
+        invalidate()
+        P.epoch, P.seq, P.last, P.retry, P.generation = e, 0, GetTime(), false, gen
+        return
+    end
+    local kind, epoch, rest = msg:match("^"..P.version.."\t([A-Z_]+)\t(%d+)\t?(.*)$")
     if not kind or epoch ~= P.epoch then return end
     if kind == "DISABLED" or kind == "ERROR" then
         invalidate(); P.epoch=nil; P.retry=false; P.tries=3
@@ -212,6 +295,9 @@ function P.Receive(prefix, msg, channel, sender)
         -- The authoritative transaction, not this acknowledgement, removes
         -- the holding. A success does not authorize local optimistic changes.
         return
+    end
+    if P.version==3 and (kind=="META_BEGIN" or kind=="META_ROW" or kind=="META_CHUNK" or kind=="META_END" or kind=="META_DONE" or kind=="META_ERROR") then
+        batchReceive(kind,rest); return
     end
     if kind == "META_DENIED" then
         say("Metadata unavailable for quest "..rest); return
@@ -268,6 +354,7 @@ frame:SetScript("OnEvent",function(_,event,...)
     if event=="CHAT_MSG_ADDON" then P.Receive(...) else hello(true) end
 end)
 frame:SetScript("OnUpdate",function()
+    if P.batch and GetTime()-P.batch.last>30 then batchFail("timeout") end
     if P.operation and GetTime()-P.operation.started>20 then
         say("Abandon result timeout; refreshing catalogue (no automatic retry)")
         recover()
@@ -279,7 +366,14 @@ frame:SetScript("OnUpdate",function()
 end)
 SLASH_AWQUESTIEPROBE1="/awq"
 SlashCmdList.AWQUESTIEPROBE=function(cmd)
-    if cmd=="dump" then
+    if cmd=="v3" or cmd=="v2" then
+        P.version=tonumber(cmd:sub(2))
+        hello(true)
+    elseif cmd=="batch party" then
+        requestBatch("PARTY_ONLY")
+    elseif cmd:match("^batch ids ") then
+        requestBatch("IDS",cmd:sub(11))
+    elseif cmd=="dump" then
         if not P.valid then say("No authoritative baseline"); return end
         local keys={}
         for k in pairs(P.rows) do keys[#keys+1]=k end
@@ -333,7 +427,7 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
         table.sort(fields)
         P.opSerial=(P.opSerial or 0)+1
         local op=tostring(P.opSerial)
-        local msg="2\tABANDON\t"..P.nonce.."\t"..P.epoch.."\t"..op.."\t"..id.."\t"..table.concat(fields,",")
+        local msg=P.version.."\tABANDON\t"..P.nonce.."\t"..P.epoch.."\t"..op.."\t"..id.."\t"..table.concat(fields,",")
         if #msg>236 then say("Request too large; select individual bots"); return end
         P.operation={id=op,quest=id,targets=targets,started=GetTime()}
         SendAddonMessage("AWQ",msg,"WHISPER",UnitName("player"))
@@ -343,14 +437,15 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
             say("Use /awq policy default|no|strategy|all"); return
         end
         if not P.valid then say("No authoritative baseline"); return end
-        SendAddonMessage("AWQ","2\tPOLICY\t"..P.nonce.."\t"..mode,"WHISPER",UnitName("player"))
+        SendAddonMessage("AWQ",P.version.."\tPOLICY\t"..P.nonce.."\t"..mode,"WHISPER",UnitName("player"))
     elseif cmd:match("^meta %d+$") then
         local id=cmd:match("%d+$")
         if not P.valid then say("No authoritative baseline"); return end
-        SendAddonMessage("AWQ","2\tMETA\t"..P.nonce.."\t"..id,"WHISPER",UnitName("player"))
+        if P.version==3 then requestBatch("IDS",id)
+        else SendAddonMessage("AWQ","2\tMETA\t"..P.nonce.."\t"..id,"WHISPER",UnitName("player")) end
     elseif cmd:match("^show %d+$") then
         local id=cmd:match("%d+$")
-        local row=P.valid and P.rows["T"..id]
+        local row=P.valid and (P.version==3 and P.metadata[id] or P.rows["T"..id])
         if not row then say("Request /awq meta "..id.." first"); return end
         local h,labels=metarow(row)
         local names={"Title","Objectives","Details","Area description","Completion text","Reward text"}
@@ -360,7 +455,7 @@ SlashCmdList.AWQUESTIEPROBE=function(cmd)
     elseif cmd=="resync" then
         if P.epoch and P.nonce then
             invalidate(); P.tries=1; P.last=GetTime()
-            SendAddonMessage("AWQ","2\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
+            SendAddonMessage("AWQ",P.version.."\tRESYNC\t"..P.nonce,"WHISPER",UnitName("player"))
         else hello(true) end
-    else say("Use /awq quest 62, /awq meta 62, /awq show 62, /awq dump, /awq policy all /awq abandon 62 Alt confirm or /awq resync") end
+    else say("Use /awq v3|v2, /awq batch party, /awq batch ids 62,76, /awq quest 62, /awq meta 62, /awq show 62, /awq dump, /awq policy all /awq abandon 62 Alt confirm or /awq resync") end
 end

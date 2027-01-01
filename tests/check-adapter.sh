@@ -28,6 +28,8 @@ build_run
 "$tmp/awqp-adapter"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-v2-adapter.cpp.in" -o "$tmp/awqp-v2-adapter"
 "$tmp/awqp-v2-adapter"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-v3-adapter.cpp.in" -o "$tmp/awqp-v3-adapter"
+"$tmp/awqp-v3-adapter"
 
 # QFA.7 standalone path and optional Playerbots adapter.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-standalone"

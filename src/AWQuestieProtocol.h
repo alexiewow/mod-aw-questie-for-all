@@ -20,8 +20,8 @@ namespace AWQuestie::Protocol
     constexpr std::size_t MaxBytes = ChunkSize * MaxChunks;
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
     inline std::string WirePrefix(unsigned version)
-    { return version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
-    enum class RequestType { Hello, Resync, Meta, Policy, Abandon };
+    { return version == 3 ? "AWQ\t3\t" : version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
+    enum class RequestType { Hello, Resync, Meta, Policy, Abandon, MetaBatch };
     struct AbandonTarget
     {
         std::string guid;
@@ -59,6 +59,9 @@ namespace AWQuestie::Protocol
         std::vector<AbandonTarget> targets{};
         bool management=false;
         std::chrono::steady_clock::time_point received=std::chrono::steady_clock::now();
+        // META_BATCH is a read, correlated separately from operation IDs.
+        bool partyOnly=false;
+        std::vector<std::uint32_t> ids{};
     };
     inline bool IsHandshake(RequestType type)
     { return type==RequestType::Hello || type==RequestType::Resync; }
@@ -68,25 +71,26 @@ namespace AWQuestie::Protocol
     {
         if (IsHandshake(old.type) && !IsHandshake(incoming.type)) return true;
         if (old.type==RequestType::Abandon && !IsHandshake(incoming.type)) return true;
-        return old.type==RequestType::Policy && incoming.type==RequestType::Meta;
+        return old.type==RequestType::Policy && (incoming.type==RequestType::Meta || incoming.type==RequestType::MetaBatch);
     }
     inline std::optional<Request> Parse(std::string_view msg)
     {
         if (msg.size()>240) return {};
-        unsigned version = msg.starts_with("AWQ\t2\t") ? 2 : 1;
+        unsigned version = msg.starts_with("AWQ\t3\t") ? 3 : msg.starts_with("AWQ\t2\t") ? 2 : 1;
         if (!msg.starts_with(WirePrefix(version))) return {};
         msg.remove_prefix(Prefix.size());
         RequestType type;
         if (msg.starts_with("HELLO\t")) { type = RequestType::Hello; msg.remove_prefix(6); }
         else if (msg.starts_with("RESYNC\t")) { type = RequestType::Resync; msg.remove_prefix(7); }
         else if (version == 2 && msg.starts_with("META\t")) { type = RequestType::Meta; msg.remove_prefix(5); }
-        else if (version == 2 && msg.starts_with("POLICY\t")) { type = RequestType::Policy; msg.remove_prefix(7); }
-        else if (version == 2 && msg.starts_with("ABANDON\t")) { type = RequestType::Abandon; msg.remove_prefix(8); }
+        else if (version == 3 && msg.starts_with("META_BATCH\t")) { type = RequestType::MetaBatch; msg.remove_prefix(11); }
+        else if (version >= 2 && msg.starts_with("POLICY\t")) { type = RequestType::Policy; msg.remove_prefix(7); }
+        else if (version >= 2 && msg.starts_with("ABANDON\t")) { type = RequestType::Abandon; msg.remove_prefix(8); }
         else return {};
         bool management=false;
         // Opt in to capability-bearing catalogue rows. Older v2 clients
         // continue to receive the existing zero capability mask.
-        if (version==2 && type==RequestType::Hello && msg.ends_with("\tABANDON"))
+        if (version>=2 && type==RequestType::Hello && msg.ends_with("\tABANDON"))
         {
             management=true;
             msg.remove_suffix(8);
@@ -94,6 +98,32 @@ namespace AWQuestie::Protocol
         std::uint32_t quest = 0;
         std::uint64_t epoch=0,operation=0;
         std::vector<AbandonTarget> targets;
+        bool partyOnly=false;
+        std::vector<std::uint32_t> ids;
+        if (type==RequestType::MetaBatch)
+        {
+            auto fields=Fields(msg,'\t',4);
+            if (fields && (*fields)[3]=="PARTY_ONLY") partyOnly=true;
+            else
+            {
+                fields=Fields(msg,'\t',5);
+                if (!fields || (*fields)[3]!="IDS") return {};
+                auto rest=(*fields)[4];
+                std::set<std::uint32_t> seen;
+                for (;;)
+                {
+                    auto sep=rest.find(',');
+                    std::uint64_t id=0;
+                    if (!Decimal(rest.substr(0,sep),id) || id>UINT32_MAX) return {};
+                    if (seen.insert(static_cast<std::uint32_t>(id)).second)
+                        ids.push_back(static_cast<std::uint32_t>(id));
+                    if (sep==std::string_view::npos) break;
+                    rest.remove_prefix(sep+1);
+                }
+            }
+            if (!Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation)) return {};
+            msg=(*fields)[0];
+        }
         if (type==RequestType::Abandon)
         {
             auto fields=Fields(msg,'\t',5);
@@ -144,7 +174,10 @@ namespace AWQuestie::Protocol
         for (char c : msg)
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_')) return {};
-        return Request{type, std::string(msg), version, quest, policy, epoch, operation, std::move(targets), management};
+        Request req{type, std::string(msg), version, quest, policy, epoch, operation, std::move(targets), management};
+        req.partyOnly=partyOnly;
+        req.ids=std::move(ids);
+        return req;
     }
     template<class Guid> struct Inbox
     {
