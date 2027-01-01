@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <limits>
 #include <map>
 #include <string>
 #include <tuple>
@@ -15,9 +16,9 @@ namespace AWQuestie::Metadata
     // party, or session pointers and no live objective counters.
     using Key = std::tuple<std::uint32_t, int, unsigned>; // quest, locale, wire format
     using Clock = std::chrono::steady_clock;
-    inline constexpr std::size_t MaxEntries = 2048;
-    inline constexpr std::size_t MaxPayloadBytes = 8 * 1024 * 1024;
-    inline constexpr auto Lifetime = std::chrono::seconds(60);
+    inline constexpr std::size_t MaxEntries = 1000;
+    inline constexpr std::size_t MaxPayloadBytes = std::numeric_limits<std::size_t>::max();
+    inline constexpr auto Lifetime = std::chrono::seconds(3600);
 
     struct Counters
     {
@@ -58,13 +59,13 @@ namespace AWQuestie::Metadata
             if (auto it=entries.find(key); it!=entries.end())
             {
                 auto& entry=it->second;
-                if (entry.schema==schema && now-entry.created<lifetime)
+                if (entry.schema==schema && (lifetime==Clock::duration::zero() || now-entry.created<lifetime))
                 {
                     ++counters.hits;
                     recent.splice(recent.begin(),recent,entry.recent);
                     return entry.row;
                 }
-                if (now-entry.created>=lifetime) ++counters.expired;
+                if (lifetime!=Clock::duration::zero() && now-entry.created>=lifetime) ++counters.expired;
                 Erase(it);
             }
             ++counters.misses;
@@ -72,7 +73,7 @@ namespace AWQuestie::Metadata
             // Never negative-cache missing definitions or truncate a valid
             // response just because it cannot be retained.
             auto size=row.size()+schema.size();
-            if (row.empty() || !maxEntries || size>maxBytes || lifetime<=Clock::duration::zero())
+            if (row.empty() || !maxEntries || size>maxBytes)
                 return row;
             while (entries.size()>=maxEntries || size>maxBytes-bytes)
             {
@@ -92,6 +93,15 @@ namespace AWQuestie::Metadata
             bytes=0;
             ++counters.invalidations;
         }
+
+        void Configure(std::size_t count, Clock::duration age)
+        {
+            Clear();
+            maxEntries=count;
+            lifetime=age;
+        }
+        std::size_t Capacity() const { return maxEntries; }
+        Clock::duration ExpireAfter() const { return lifetime; }
 
         Counters const& Stats() const { return counters; }
         std::size_t Size() const { return entries.size(); }

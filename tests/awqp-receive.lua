@@ -112,3 +112,53 @@ assert(not p.valid and not p.epoch)
 print("QFA.5b Lua v2 atomic baseline/delta, metadata, token/revision, exact removal/reaccept, spoofing, gap, replay, invalid scope, incomplete transaction and disable passed")
 
 print("QFA.7 Lua: capability mask, confirmation, exact targets/tokens, batch results, spoof/replay denial and authoritative removal passed")
+
+-- v3 opt-in: preserve the existing catalogue transaction format and a
+-- separate request-correlated metadata stream. No optimistic progress edits.
+SlashCmdList.AWQUESTIEPROBE("v3")
+assert(sent[#sent][2]:match("^3\tHELLO\t[%w_-]+\tABANDON$"))
+r("3\tWELCOME\t"..p.nonce.."\t9\t3")
+local function v3txn(e,s,mode,data)
+    local n=math.ceil(#data/160)
+    r("3\tBEGIN\t"..e.."\t"..s.."\t"..mode.."\t"..n)
+    for i=1,n do r("3\tCHUNK\t"..e.."\t"..s.."\t"..i.."\t"..data:sub((i-1)*160+1,i*160)) end
+    r("3\tEND\t"..e.."\t"..s.."\t"..n)
+end
+v3txn("9","1","F",first)
+assert(p.valid and p.generation=="3")
+SlashCmdList.AWQUESTIEPROBE("batch ids 62,76")
+local b=p.batch.id
+assert(sent[#sent][2]=="3\tMETA_BATCH\t"..p.nonce.."\t9\t"..b.."\tIDS\t62,76")
+local function br(kind,tail,sender) r("3\t"..kind.."\t9\t"..b.."\t"..tail,sender) end
+br("META_BEGIN","3\t2","Other")
+assert(not p.batch.count)
+br("META_BEGIN","3\t2")
+br("META_ROW","62\tok\t1")
+br("META_CHUNK","62\t1\t"..meta)
+assert(not p.metadata["62"])
+v3txn("9","2","D","Q2:62="..q2.."|")
+br("META_END","62\t1")
+assert(p.valid and p.seq==2 and p.metadata["62"]==meta and not p.rows.T62)
+br("META_ROW","76\tdenied\t0")
+br("META_END","76\t0")
+br("META_DONE","2")
+assert(not p.batch and p.metadata["62"]==meta and not p.metadata["76"])
+SlashCmdList.AWQUESTIEPROBE("batch party");b=p.batch.id
+br("META_BEGIN","3\t1")
+br("META_ROW","76\tok\t2")
+br("META_CHUNK","76\t2\t"..meta) -- gap: no partial publish, retain catalogue and prior rows
+assert(not p.batch and p.valid and not p.metadata["76"] and p.metadata["62"]==meta)
+SlashCmdList.AWQUESTIEPROBE("meta 62");b=p.batch.id
+br("META_BEGIN","3\t1")
+br("META_ROW","76\tok\t1") -- unexpected explicit ID
+assert(not p.batch and p.valid and not p.metadata["76"])
+r("3\tWELCOME\t"..p.nonce.."\t10\t4")
+assert(not p.valid and not next(p.metadata) and p.generation=="4")
+v3txn("10","1","F",first)
+SlashCmdList.AWQUESTIEPROBE("batch party")
+r("3\tMETA_BEGIN\t10\t"..p.batch.id.."\t4\t0")
+r("3\tMETA_DONE\t10\t"..p.batch.id.."\t0")
+assert(not p.batch and p.valid)
+SlashCmdList.AWQUESTIEPROBE("v2")
+assert(sent[#sent][2]:match("^2\tHELLO\t"))
+print("QFA.9b Lua v3 batch receiver: explicit/party mode, spoof and gap rejection, independent catalogue, atomic records, denial, generation reset, empty batch and v2 fallback passed")

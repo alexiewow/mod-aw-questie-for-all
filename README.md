@@ -1056,3 +1056,77 @@ revisit only if measurements show a need.
   Existing selected metadata can repopulate immediately on the same poll.
   A full restart should start cold.
 - QFA.9a does not yet eliminate the v2 client single-quest request pacing.
+
+## QFA.9b — AWQP v3 batch metadata transport (backend + probe)
+
+QFA.9a's cache is now controlled by `AWQuestieForAll.CacheSize` (1000
+quest/locale/format entries by default, 0 disables caching) and
+`AWQuestieForAll.CacheExpire` (3600 seconds from construction by default,
+0 disables time expiry). Negative values revert to defaults. The initial
+fixed payload-byte limit has been removed; LRU capacity is the configured
+entry count. Reload config clears/reconfigures the cache; GM
+`.awqp cache clear` clears it. `.awqp cache` includes effective settings,
+metadata generation and batch request/record/message/byte counters.
+
+v1 and v2 clients keep their existing wire formats and requests. v3 opts
+in via `AWQ TAB 3 TAB HELLO TAB nonce [TAB ABANDON]`. The v3 WELCOME adds
+a positive process-local metadata generation after its epoch. A cache clear
+or config reload increments generation and resets v3 streams to a new epoch.
+Clients also treat a different realm/session as a different cache context.
+Ordinary catalogue frames retain v2 row schemas, including stable holding
+identity and lifecycle; management negotiation retains existing semantics.
+
+Read-only batch request (fields separated by TAB):
+`AWQ 3 META_BATCH nonce epoch requestId PARTY_ONLY` or
+`AWQ 3 META_BATCH nonce epoch requestId IDS id,id,...`.
+PARTY_ONLY derives all unique ready party holdings not held by the viewer;
+IDS deduplicates explicit IDs and returns denial for out-of-scope IDs.
+Request ID is a monotonically increasing positive decimal within the epoch,
+independent of mutation operation IDs. One outstanding logical request per
+viewer; a client waits for the result or times out before retrying missing
+IDs. Explicit lists must fit the native 240-byte full message; a full
+PARTY_ONLY request can cover the complete party without enumerating IDs.
+The request runs on the next normal world poll, without the sequential
+metadata pacing of v2.
+
+All response frames begin with `AWQ 3`, then:
+- `META_BEGIN epoch requestId generation recordCount`
+- `META_ROW epoch requestId questId status chunkCount` (ok, denied, unavailable)
+- `META_CHUNK epoch requestId questId chunkIndex payload`
+- `META_END epoch requestId questId chunkCount`
+- `META_DONE epoch requestId recordCount`
+- `META_ERROR epoch requestId stale` for a replay/stale ID.
+
+A successful row uses the existing v2 metadata field schema, raw localised
+text and existing per-field limits; the template definition payload is split
+into 160-byte opaque chunks and validated before publication. Unknown or
+denied rows have zero chunks. No total catalogue-size throttle, per-record
+delay or additional app-level bandwidth cap is imposed. Existing catalogue
+transport bounds remain. Epoch/generation changes invalidate in-flight
+requests; live scope is checked before response delivery. Metadata never
+changes authoritative progress or grants access to arbitrary quests. Partial
+or malformed batch records are discarded without discarding the catalogue
+or already validated records. A complete batch can exceed the v2 one-
+transaction byte limit: each definition has its own framing and validation.
+
+This increment deliberately retains the v2 definition schema; expanded
+reward/category metadata and improved text field limits are not implemented
+here. AWQP progress continues without metadata being included in Q rows.
+Probe starts in v2 mode for legacy compatibility; use `/awq v3` to opt in
+and `/awq v2` to switch back. QuestieLog v3 integration is a later increment.
+Do not enable AWQuestieProbe and QuestieLog simultaneously on one character.
+
+### Acceptance
+1. Build/test using the three standard check scripts. Restart Bloodworks,
+   confirm the QFA.9b line. Install probe from tests/addon/AWQuestieProbe.
+2. Disable QuestieLog temporarily; leave regular Questie enabled. /reload.
+3. Join an ordinary party with differing quest logs. Run `/awq v3` then
+   wait for baseline. `/awq batch party` and inspect `/awq show <questId>`.
+   Repeat; `.awqp cache` should show a single additional batch request
+   and hits for already cached definitions.
+4. Use `/awq batch ids 62,76,999999` with actual held IDs substituted;
+   expect valid definitions and an explicit denial for the unheld ID.
+5. `.awqp cache clear` should invalidate v3 scope and rebuild on next
+   request; check configuration reload reflects size and expiry overrides.
+6. Verify v2 fallback via `/awq v2`, `/awq meta <heldQuestId>` and normal
+   progress. In-game latency measurements remain an acceptance task.

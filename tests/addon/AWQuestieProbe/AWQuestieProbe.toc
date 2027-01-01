@@ -1,5 +1,5 @@
 ## Interface: 30300
 ## Title: AWQuestieProbe
-## Notes: QFA.7 catalogue and explicit abandonment diagnostics
-## Version: 2.2
+## Notes: QFA.9b catalogue, batch metadata and explicit abandonment diagnostics
+## Version: 3.0
 AWQuestieProbe.lua

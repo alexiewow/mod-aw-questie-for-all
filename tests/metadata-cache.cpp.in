@@ -40,5 +40,12 @@ int main()
     assert(small.Size()==1 && small.PayloadBytes()==9);
     Cache disabled(0,0,10s);
     assert(disabled.Get(a,"x",build,t)=="metadata" && disabled.Size()==0);
+    Cache unlimited(1,40,Clock::duration::zero());
+    assert(unlimited.Get(a,"same",build,t)=="metadata");
+    auto before=builds;
+    assert(unlimited.Get(a,"same",build,t+36000s)=="metadata" && builds==before);
+    unlimited.Configure(0,1h);
+    assert(unlimited.Size()==0 && unlimited.Capacity()==0 && unlimited.ExpireAfter()==1h);
+    assert(unlimited.Get(a,"same",build,t)=="metadata" && unlimited.Size()==0);
     std::cout<<"QFA.9a metadata cache: reuse, locale/format isolation, LRU, byte bound, schema change, expiry, clear and uncached failures passed\n";
 }

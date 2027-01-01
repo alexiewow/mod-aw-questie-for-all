@@ -419,6 +419,16 @@ namespace
     Meta::Cache metadataCache;
     // Config callbacks only signal; the world poll owns the cache.
     std::atomic<bool> metadataInvalidation{false};
+    std::uint64_t metadataGeneration=1;
+    std::uint64_t batchRequests=0, batchRecords=0, batchMessages=0, batchWireBytes=0;
+
+    std::pair<std::size_t,std::chrono::seconds> CacheSettings()
+    {
+        auto count=sConfigMgr->GetOption<int32>("AWQuestieForAll.CacheSize",1000);
+        auto expiry=sConfigMgr->GetOption<int32>("AWQuestieForAll.CacheExpire",3600);
+        return {count<0 ? Meta::MaxEntries : static_cast<std::size_t>(count),
+            expiry<0 ? Meta::Lifetime : std::chrono::seconds(expiry)};
+    }
 
     std::string BuildQuestMetadata(AWQuestie::QuestState const& state, int locale, Quest const* q)
     {
@@ -525,7 +535,7 @@ namespace
             auto* source = member.guid == receiver->GetGUID() ? receiver : ObjectAccessor::FindPlayer(member.guid);
             std::string value = AP::Hex(member.name) + "," + (member.state ? "1" : "0") + "," +
                 (member.state && Ready(source) ? (source->GetSession()->IsHeadless() ? "B" : "H") : "?");
-            if (version == 2)
+            if (version >= 2)
                 value += "," + (member.state && Ready(source) ? std::to_string(source->getClass()) : "?") + "," +
                     std::to_string(management && member.state && !AbandonPermission(receiver,source,AbandonPolicy()) ? Abandon::Capability : 0);
             view.records[key] = value;
@@ -537,7 +547,7 @@ namespace
                 if (auto const* tmpl = sObjectMgr->GetQuestTemplate(q.id))
                 {
                     title = tmpl->GetTitle();
-                    if (version == 2)
+                    if (version >= 2)
                         if (auto const* loc = sObjectMgr->GetQuestLocale(q.id))
                             title = Localized(title, &loc->Title, locale);
                 }
@@ -558,7 +568,7 @@ namespace
                     row += ";" + std::to_string(static_cast<unsigned>(c.kind)) + "," +
                         std::to_string(c.slot) + "," + std::to_string(c.target) + "," +
                         std::to_string(c.required) + "," + AWKnown(c.actual) + "," + AWKnown(c.satisfied);
-                    if (version == 2) row += std::string(",")+ObjectiveClass(q,c);
+                    if (version >= 2) row += std::string(",")+ObjectiveClass(q,c);
                 }
                 view.records["Q" + guid + ":" + std::to_string(q.id)] = std::move(row);
             }
@@ -571,7 +581,8 @@ namespace
         struct Stream
         {
             std::string nonce;
-            std::uint64_t epoch = 0, lastOperation = 0;
+            std::uint64_t epoch = 0, lastOperation = 0, lastBatch = 0, generation = 0;
+            std::optional<AP::Request> batch;
             ObjectGuid party{};
             uint32 seq = 0, cooldown = 0, idle = 0;
             bool full = true, management=false;
@@ -591,6 +602,9 @@ namespace
         {
             s.epoch = ++epochCounter;
             s.lastOperation=0;
+            s.lastBatch=0;
+            s.batch.reset();
+            s.generation=metadataGeneration;
             s.party=PartyIdentity(player);
             s.seq = 0;
             s.full = true;
@@ -603,14 +617,66 @@ namespace
             s.instances = {};
             s.metadata = 0;
             s.resetRequired = false;
-            SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch));
+            SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch)
+                +(s.version==3 ? "\t"+std::to_string(s.generation) : ""));
         }
+        // One logical request, independent per-quest frames. No delay between
+        // records, no retry of already delivered rows. Scope is rechecked
+        // on the world thread before any record is emitted.
+        void SendMetadataBatch(Player* receiver, Stream& s, AP::Request const& req)
+        {
+            auto key=std::to_string(s.epoch)+"\t"+std::to_string(req.operation);
+            auto emit=[&](std::string const& message)
+            {
+                auto wire=AP::WirePrefix(3)+message;
+                ++batchMessages;
+                batchWireBytes+=wire.size();
+                SendAW(receiver,wire);
+            };
+            if (req.epoch!=s.epoch || req.operation<=s.lastBatch)
+            {
+                emit("META_ERROR\t"+key+"\tstale");
+                return;
+            }
+            s.lastBatch=req.operation;
+            ++batchRequests;
+            std::map<uint32,AWQuestie::QuestState> held;
+            std::set<uint32> own;
+            for (auto const& member:CollectCatalogue(receiver))
+                if (member.state)
+                    for (auto const& q:member.state->quests)
+                    {
+                        held.try_emplace(q.id,q);
+                        if (member.guid==receiver->GetGUID()) own.insert(q.id);
+                    }
+            std::vector<uint32> ids=req.ids;
+            if (req.partyOnly)
+                for (auto const& [id,q]:held)
+                    if (!own.contains(id)) ids.push_back(id);
+            emit("META_BEGIN\t"+key+"\t"+std::to_string(s.generation)+"\t"+std::to_string(ids.size()));
+            int locale=receiver->GetSession()->GetSessionDbLocaleIndex();
+            for (auto id:ids)
+            {
+                auto record=held.find(id);
+                auto row=record==held.end() ? std::string{} : QuestMetadata(record->second,locale);
+                auto status=record==held.end() ? "denied" : row.empty() ? "unavailable" : "ok";
+                auto entry=key+"\t"+std::to_string(id)+"\t";
+                auto count=(row.size()+AP::ChunkSize-1)/AP::ChunkSize;
+                emit("META_ROW\t"+entry+status+"\t"+std::to_string(count));
+                for (std::size_t i=0;i<count;++i)
+                    emit("META_CHUNK\t"+entry+std::to_string(i+1)+"\t"+row.substr(i*AP::ChunkSize,AP::ChunkSize));
+                emit("META_END\t"+entry+std::to_string(count));
+                ++batchRecords;
+            }
+            emit("META_DONE\t"+key+"\t"+std::to_string(ids.size()));
+        }
+
         void DrainEvents()
         {
             auto [events,lostEvents]=AP::EventInbox<ObjectGuid>::Take();
             for (auto& [guid,stream]:streams)
             {
-                if (stream.version!=2) continue;
+                if (stream.version<2) continue;
                 if (lostEvents) stream.resetRequired=true;
                 for (auto const& event:events)
                 {
@@ -628,7 +694,7 @@ namespace
             // Revalidate separately for each explicit target, including after
             // the previous target's native hooks execute.
             DrainEvents();
-            if (s.resetRequired || s.party!=PartyIdentity(receiver)) return "stale-scope";
+            if (s.resetRequired || (s.version==3 && s.generation!=metadataGeneration) || s.party!=PartyIdentity(receiver)) return "stale-scope";
             auto* target=AbandonTarget(receiver,wanted.guid);
             if (auto error=AbandonPermission(receiver,target,AbandonPolicy())) return error;
             if (!InLog(target,req.quest)) return "not-held";
@@ -680,7 +746,7 @@ namespace
         void ExecuteAbandon(Player* receiver,Stream& s,AP::Request const& req)
         {
             char const* common=nullptr;
-            if (req.epoch!=s.epoch || req.nonce!=s.nonce || s.version!=2) common="stale-epoch";
+            if (req.epoch!=s.epoch || req.nonce!=s.nonce || s.version<2) common="stale-epoch";
             else if (!s.management) common="not-negotiated";
             else if (req.operation<=s.lastOperation) common="replay";
             else
@@ -749,12 +815,12 @@ namespace
                 auto& s = streams.at(guid);
                 auto* receiver = online.at(guid);
                 if (s.cooldown) --s.cooldown;
-                if (s.request && !s.cooldown &&
+                if (s.request && (!s.cooldown || s.request->type==AP::RequestType::MetaBatch) &&
                     (s.request->type!=AP::RequestType::Abandon || budget>=s.request->targets.size()))
                 {
                     auto req = std::move(*s.request);
                     s.request.reset();
-                    s.cooldown = 2;
+                    if (req.type!=AP::RequestType::MetaBatch) s.cooldown = 2;
                     if (req.type==AP::RequestType::Abandon)
                     {
                         ExecuteAbandon(receiver,s,req);
@@ -773,6 +839,12 @@ namespace
                             Share::Name(req.policy)+"\t"+status);
                         --budget;
                     }
+                    else if (req.type == AP::RequestType::MetaBatch)
+                    {
+                        // One outstanding batch per client; catalogue and
+                        // session scope are checked before it is dispatched.
+                        s.batch=std::move(req);
+                    }
                     else if (req.type == AP::RequestType::Meta)
                     {
                         // Defer while a previous transaction is in flight;
@@ -790,7 +862,7 @@ namespace
                 }
                 if (!s.epoch || !budget) continue;
                 auto view = BuildAWView(receiver, s.version, s.metadata,s.management);
-                if (s.resetRequired || s.party!=PartyIdentity(receiver) || (!s.scope.empty() && view.scope != s.scope))
+                if (s.resetRequired || (s.version==3 && s.generation!=metadataGeneration) || s.party!=PartyIdentity(receiver) || (!s.scope.empty() && view.scope != s.scope))
                 {
                     // Never continue queued packets for a changed roster or
                     // readiness scope. New epoch invalidates the old view.
@@ -802,7 +874,7 @@ namespace
                 if (!budget) continue;
                 if (s.frames.empty())
                 {
-                    if (s.version == 2)
+                    if (s.version >= 2)
                     {
                         if (s.metadata && (!view.metaEligible || !view.records.contains("T"+std::to_string(s.metadata))))
                         {
@@ -847,6 +919,14 @@ namespace
                     SendAW(receiver, AP::WirePrefix(s.version)+"HEARTBEAT\t" + std::to_string(s.epoch) + "\t" + std::to_string(s.seq));
                     --budget;
                     s.idle = 0;
+                }
+                if (s.batch)
+                {
+                    auto request=std::move(*s.batch);
+                    s.batch.reset();
+                    // No additional application-level budget for an ordinary
+                    // batch; progress frames above retain their native order.
+                    SendMetadataBatch(receiver,s,request);
                 }
             }
         }
@@ -930,7 +1010,7 @@ namespace
         uint32 quest;
         bool native = false;
         bool catalogue = false;
-        bool cache = false;
+        bool cache = false, clearCache = false;
     };
 
     std::mutex inspectMutex;
@@ -942,10 +1022,10 @@ namespace
         pendingInspections.insert_or_assign(receiver, InspectRequest{bot, quest, native, catalogue});
     }
 
-    void RequestCacheInspect(ObjectGuid receiver)
+    void RequestCacheInspect(ObjectGuid receiver, bool clear=false)
     {
         std::lock_guard<std::mutex> guard(inspectMutex);
-        pendingInspections.insert_or_assign(receiver, InspectRequest{{},0,false,false,true});
+        pendingInspections.insert_or_assign(receiver, InspectRequest{{},0,false,false,true,clear});
     }
 
     template<class T>
@@ -1039,10 +1119,18 @@ namespace
             ChatHandler trace(receiver->GetSession());
             if (request.cache)
             {
+                if (request.clearCache)
+                {
+                    metadataCache.Clear();
+                    ++metadataGeneration;
+                }
                 auto const& stats=metadataCache.Stats();
                 trace.PSendSysMessage("QFA.9a metadata cache: entries={} payload-bytes={} hits={} misses={} evictions={} expired={} invalidations={}",
                     metadataCache.Size(),metadataCache.PayloadBytes(),stats.hits,stats.misses,
                     stats.evictions,stats.expired,stats.invalidations);
+                trace.PSendSysMessage("QFA.9b settings: size={} expiry={}s generation={} batch-requests={} records={} messages={} wire-bytes={}",
+                    metadataCache.Capacity(),std::chrono::duration_cast<std::chrono::seconds>(metadataCache.ExpireAfter()).count(),
+                    metadataGeneration,batchRequests,batchRecords,batchMessages,batchWireBytes);
                 continue;
             }
             bool active = AutoEnabled();
@@ -1156,9 +1244,10 @@ namespace
 
         void OnAfterConfigLoad(bool reload) override
         {
-            if (reload) metadataInvalidation.store(true);
-            LOG_INFO("module", "AWQuestieForAll QFA.9a v1.0 {} - shared metadata cache: {} entries, {} payload bytes, {} second lifetime",
-                reload ? "reloaded" : "initialised",Meta::MaxEntries,Meta::MaxPayloadBytes,Meta::Lifetime.count());
+            metadataInvalidation.store(true);
+            auto [count,expiry]=CacheSettings();
+            LOG_INFO("module", "AWQuestieForAll QFA.9b v1.0 {} - AWQP v3 batch metadata, cache size={} expiry={}s",
+                reload ? "reloaded" : "initialised",count,expiry.count());
             LOG_INFO("module", "AWQuestieForAll QP.4 v1.0 {} - diagnostics {}, automatic sync {}",
                 reload ? "reloaded" : "initialised", Enabled() ? "enabled" : "disabled",
                 AutoEnabled() ? "enabled" : "disabled");
@@ -1188,7 +1277,12 @@ namespace
                 return;
             }
             remaining = 1000; // coalesce slow ticks; never run a catch-up burst
-            if (metadataInvalidation.exchange(false)) metadataCache.Clear();
+            if (metadataInvalidation.exchange(false))
+            {
+                auto [count,expiry]=CacheSettings();
+                metadataCache.Configure(count,expiry);
+                ++metadataGeneration;
+            }
             RunInspections();
             awStreams.Poll();
             bool active = AutoEnabled();
@@ -1296,13 +1390,18 @@ namespace
 
         ChatCommandTable GetCommands() const override
         {
+            static ChatCommandTable cacheActions =
+            {
+                { "", CacheStatus, SEC_GAMEMASTER, Console::No },
+                { "clear", CacheClear, SEC_GAMEMASTER, Console::No }
+            };
             static ChatCommandTable actions =
             {
                 { "list",   List,   SEC_GAMEMASTER, Console::No },
                 { "inspect", Inspect, SEC_GAMEMASTER, Console::No },
                 { "state", NativeState, SEC_GAMEMASTER, Console::No },
                 { "catalogue", Catalogue, SEC_GAMEMASTER, Console::No },
-                { "cache", CacheStatus, SEC_GAMEMASTER, Console::No },
+                { "cache", cacheActions },
                 { "show",   Show,   SEC_GAMEMASTER, Console::No },
                 { "update", Update, SEC_GAMEMASTER, Console::No },
                 { "remove", Remove, SEC_GAMEMASTER, Console::No }
@@ -1405,6 +1504,15 @@ namespace
             if (!receiver) return true;
             RequestCacheInspect(receiver->GetGUID());
             handler->SendSysMessage("QFA.9a metadata cache inspection queued.");
+            return true;
+        }
+
+        static bool CacheClear(ChatHandler* handler)
+        {
+            auto* receiver=NativeReceiver(handler);
+            if (!receiver) return true;
+            RequestCacheInspect(receiver->GetGUID(),true);
+            handler->SendSysMessage("QFA.9b metadata cache clear queued.");
             return true;
         }
 

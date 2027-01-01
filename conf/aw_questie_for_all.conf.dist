@@ -37,3 +37,12 @@ AWQuestieForAll.AllowQuestSharePolicyOverride = 1
 # no = never; controlled = requester's own bots; all = any party bot.
 # Human clients are never eligible. Invalid value fails closed.
 AWQuestieForAll.AllowBotQuestAbandon = controlled
+
+# Maximum number of shared quest/locale/format metadata definitions.
+# 0 disables caching; negative values fall back to the default.
+AWQuestieForAll.CacheSize = 1000
+
+# Absolute metadata lifetime in seconds from construction.
+# 0 disables time-based expiry; negative values fall back to the default.
+# Config reload, manual cache clear, and server restart invalidate entries.
+AWQuestieForAll.CacheExpire = 3600
