@@ -1244,3 +1244,16 @@ MANAGE3 receives the original reason vocabulary, and older clients remain
 unchanged. No changes to share acceptance or quest eligibility: the
 existing native acceptance path requires both players to be on the same
 map/instance, but does not impose a proximity limit for player quest givers.
+
+### QFA.11f — Playerbot quest share feedback
+
+`AWQuestieForAll.BotsAnnounceQuestShares = 1` (default) enables
+Playerbots' native whisper API for final outcomes of shares actually
+executed by the module: explicit Synch outgoing shares and QFA.6
+genuine native offers handled after the grace period. Feedback names
+the quest and reports acceptance only if an active slot was observed,
+or a refusal reason on a failed attempt. It targets the actual human
+sharer, not a different bot controller. No whispers during catalogue
+inspection or for human recipients, stale/consumed native offers, or
+quest requests where the human is the acceptor. Set to 0 for quiet
+operation; wire results and native notifications are unaffected.

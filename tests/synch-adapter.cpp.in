@@ -19,7 +19,7 @@ int main()
 #endif
     for (uint32 id=60;id<=64;++id)
     {
-        Quest q; q.id=id; q.questFlags=QUEST_FLAGS_SHARABLE; objectMgr.quests[id]=q;
+        Quest q; q.id=id; q.title="Quest "+std::to_string(id); q.questFlags=QUEST_FLAGS_SHARABLE; objectMgr.quests[id]=q;
         auto* player=id<62?&a:id==62?&b:&c;
         player->quests[id-60]=id; player->status[id]=QUEST_STATUS_INCOMPLETE;
     }
@@ -101,6 +101,7 @@ int main()
 #if AWQ_PLAYERBOTS_API
     assert(InLog(&b,60) && !InLog(&b,61) && sb.acceptCalls==1);
     assert(firstResult.find("Y2:60\taccepted")!=std::string::npos);
+    assert(bai.whispers.size()==1 && bai.whispers[0].first=="Accepted [Quest 60]" && bai.whispers[0].second=="1");
 #endif
     // Human accepts native offer, then another human declines theirs.
     c.quests[0]=60;c.status[60]=QUEST_STATUS_INCOMPLETE;c.divider=0;
@@ -118,6 +119,20 @@ int main()
     assert(InLog(&a,63) && !InLog(&a,64) && !InLog(&c,61) && !InLog(&d,60));
 #if AWQ_PLAYERBOTS_API
     assert(InLog(&a,62));
+    assert(bai.whispers.size()==1); // human request and native human offer do not fake bot acceptance
+    config.shareFeedback=false;
+    AWQuestie::BotFeedback::ShareResult(&b,&a,60,"accepted");
+    assert(bai.whispers.size()==1);
+    config.shareFeedback=true;
+    AWQuestie::BotFeedback::ShareResult(&b,&a,61,"capacity");
+    assert(bai.whispers.size()==2 && bai.whispers.back().first=="Cannot accept [Quest 61]: unable to add quest");
+    AWQuestie::BotFeedback::ShareResult(&b,&d,61,"busy");
+    assert(bai.whispers.back().second=="4"); // actual sharer, not the bot's owner
+    d.group=nullptr;
+    AWQuestie::BotFeedback::ShareResult(&b,&d,61,"accepted");
+    assert(bai.whispers.size()==3);
+    d.group=&party;
+    std::cout<<"QFA.11f Synch bot whisper: actual sharer, final success, failure, policy switch and scope passed\n";
     config.shareMode="no";settle();collect();assert(!rows.contains("Y2:61"));
 #endif
     assert(send(2,seq,mask({"S3:64"})).find("replay")!=std::string::npos);

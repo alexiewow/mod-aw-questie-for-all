@@ -58,7 +58,7 @@ int main()
     auto clear=[&]{
         alt.quests={}; alt.divider={}; sb.nativeCalls=0; sb.nativeDeclines=0; sb.nativeAccept=true;
         sa.packets.clear(); sc.packets.clear();
-        shareOffers.Clear();
+        shareOffers.Clear(); ai.whispers.clear();
     };
     auto poll=[&]{ProcessReady(Share::Clock::now()+std::chrono::seconds(1));};
     auto attempt=[&](Player& from,bool expected,bool declined=false)
@@ -79,6 +79,12 @@ int main()
         }
         poll();
         assert(sb.nativeCalls==(expected?1u:0u) && sb.nativeDeclines==(declined?1u:0u)); // no retries
+        assert(ai.whispers.size()==((expected||declined)&&config.shareFeedback?1u:0u));
+        if (!ai.whispers.empty())
+        {
+            assert(ai.whispers[0].second==from.GetName());
+            assert(ai.whispers[0].first.starts_with(expected?"Accepted [47]":"Cannot accept [47]"));
+        }
     };
     // Strategy default: no Questie, no AWQP, no development probe.
     attempt(shooter,false,true);
@@ -102,6 +108,7 @@ int main()
     assert(!Preferences::Get(pally.guid)); attempt(shooter,false,true);
     config.shareMode="all"; worldScript.OnAfterConfigLoad(true);
     attempt(shooter,true); attempt(pally,true);
+    config.shareFeedback=false; attempt(shooter,true); config.shareFeedback=true;
     config.shareMode="no"; worldScript.OnAfterConfigLoad(true);
     attempt(shooter,false,true); assert(captureOffers);
     config.shareOverride=true; worldScript.OnAfterConfigLoad(true);
@@ -193,6 +200,7 @@ int main()
     ProcessReady(Share::Clock::now()+Share::OfferLifetime+std::chrono::seconds(1)); assert(!sb.nativeCalls && !sb.nativeDeclines);
     clear(); offer(shooter); sb.nativeAccept=false; poll(); poll();
     assert(sb.nativeCalls==1 && !sb.nativeDeclines && alt.quests[0]==0); // no fabricated success
+    assert(ai.whispers.size()==1 && ai.whispers.front().first.starts_with("Cannot accept [47]"));
     clear(); offer(shooter);
     config.enabled=false; worldScript.OnAfterConfigLoad(true); poll(); assert(!sb.nativeCalls && !sb.nativeDeclines);
     config.enabled=true; worldScript.OnAfterConfigLoad(true);
