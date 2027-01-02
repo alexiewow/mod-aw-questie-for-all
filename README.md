@@ -1268,3 +1268,24 @@ removal. Denials, failed removals and replays do not produce success
 whispers. A v3 `OP_FEEDBACK` acknowledgement before the unchanged
 `OP_RESULT` permits updated clients to suppress duplicate success text.
 Older clients remain compatible.
+
+### QFA.12 — Full party mesh
+
+Opt-in `MANAGE5` / `SYNCH_MESH` extends the committed catalogue with
+`X<recipientGUID>:<questID>` rows for missing holdings within the union
+of active party quests. The value is `from-<sourceGUID>` for an exact
+eligible existing holder, or a bounded refusal reason. Old Y/S
+eligibility and targeted Share are unchanged. The new MESH operation
+uses the same epoch/sequence-bound bitmask, ordered by X key (maximum
+500 edges, 125 hex characters). Selection never substitutes another
+source and never sends an unselected edge. Result keys are X rows.
+
+A controlled/all bot source must satisfy requester policy; bot recipients
+must satisfy the effective automatic acceptance policy. A third-party
+human source must have enabled sharing, and Ask generates an exact
+recipient consent ticket (MESH_OFFER, or the existing SHARE_OFFER for
+the initiator). Human recipients other than the initiator receive a native
+share offer and are never auto-accepted. The same native accept handler,
+instance checks, scoped job bounds and no-retry behaviour apply.
+Bot recipient feedback is sent to the human who initiated the mesh.
+The native map/interaction restrictions remain unchanged in this stage.

@@ -66,9 +66,10 @@ namespace AWQuestie::Protocol
         bool questManagement=false;
         HumanShare humanShare=HumanShare::No;
         bool approved=false;
-        bool synch=false, synchStatus=false, synchDetails=false;
+        bool synch=false, synchStatus=false, synchDetails=false, mesh=false;
         std::uint32_t sequence=0;
         std::string mask{};
+        std::string meshSource{};
     };
     inline bool IsHandshake(RequestType type)
     { return type==RequestType::Hello || type==RequestType::Resync; }
@@ -87,6 +88,7 @@ namespace AWQuestie::Protocol
         unsigned version = msg.starts_with("AWQ\t3\t") ? 3 : msg.starts_with("AWQ\t2\t") ? 2 : 1;
         if (!msg.starts_with(WirePrefix(version))) return {};
         msg.remove_prefix(Prefix.size());
+        bool meshCommand=msg.starts_with("MESH\t");
         RequestType type;
         if (msg.starts_with("HELLO\t")) { type = RequestType::Hello; msg.remove_prefix(6); }
         else if (msg.starts_with("RESYNC\t")) { type = RequestType::Resync; msg.remove_prefix(7); }
@@ -97,9 +99,10 @@ namespace AWQuestie::Protocol
         else if (version==3 && msg.starts_with("REQUEST\t")) { type=RequestType::QuestRequest; msg.remove_prefix(8); }
         else if (version==3 && msg.starts_with("SHARE_REPLY\t")) { type=RequestType::ShareReply; msg.remove_prefix(12); }
         else if (version==3 && msg.starts_with("PRESENCE\t")) { type=RequestType::Presence; msg.remove_prefix(9); }
+        else if (version==3 && msg.starts_with("MESH\t")) { type=RequestType::Synch; msg.remove_prefix(5); }
         else if (version==3 && msg.starts_with("SYNCH\t")) { type=RequestType::Synch; msg.remove_prefix(6); }
         else return {};
-        bool synch=false, synchStatus=false, synchDetails=false;
+        bool synch=false, synchStatus=false, synchDetails=false, mesh=false;
         std::uint32_t sequence=0;
         std::string mask;
         bool management=false,questManagement=false,approved=false;
@@ -107,7 +110,7 @@ namespace AWQuestie::Protocol
         if (version==3 && type==RequestType::Hello)
         {
             auto fields=Fields(msg,'\t',3);
-            if (fields && ((*fields)[1]=="MANAGE" || (*fields)[1]=="MANAGE2" || (*fields)[1]=="MANAGE3" || (*fields)[1]=="MANAGE4"))
+            if (fields && ((*fields)[1]=="MANAGE" || (*fields)[1]=="MANAGE2" || (*fields)[1]=="MANAGE3" || (*fields)[1]=="MANAGE4" || (*fields)[1]=="MANAGE5"))
             {
                 auto mode=(*fields)[2];
                 if (mode=="ask") humanShare=HumanShare::Ask;
@@ -115,7 +118,8 @@ namespace AWQuestie::Protocol
                 else if (mode!="no") return {};
                 management=questManagement=true;
                 synch=(*fields)[1]!="MANAGE";
-                synchDetails=(*fields)[1]=="MANAGE4";
+                mesh=(*fields)[1]=="MANAGE5";
+                synchDetails=(*fields)[1]=="MANAGE4" || mesh;
                 synchStatus=(*fields)[1]=="MANAGE3" || synchDetails;
                 msg=(*fields)[0];
             }
@@ -191,7 +195,7 @@ namespace AWQuestie::Protocol
             if (!fields || !Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation) ||
                 !Decimal((*fields)[3],seq) || seq>UINT32_MAX) return {};
             auto bits=(*fields)[4];
-            if (bits.empty() || bits.size()>50 || bits.find_first_not_of("0123456789abcdef")!=std::string_view::npos)
+            if (bits.empty() || bits.size()>(meshCommand?125:50) || bits.find_first_not_of("0123456789abcdef")!=std::string_view::npos)
                 return {};
             sequence=static_cast<std::uint32_t>(seq); mask=bits; msg=(*fields)[0];
         }
@@ -236,7 +240,7 @@ namespace AWQuestie::Protocol
         req.questManagement=questManagement; req.humanShare=humanShare; req.approved=approved;
         req.partyOnly=partyOnly;
         req.ids=std::move(ids);
-        req.synch=synch; req.synchStatus=synchStatus; req.synchDetails=synchDetails; req.sequence=sequence; req.mask=std::move(mask);
+        req.synch=synch; req.synchStatus=synchStatus; req.synchDetails=synchDetails; req.mesh=mesh || meshCommand; req.sequence=sequence; req.mask=std::move(mask);
         return req;
     }
     template<class Guid> struct Inbox

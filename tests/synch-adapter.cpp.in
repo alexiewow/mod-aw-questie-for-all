@@ -183,4 +183,73 @@ int main()
     for(auto const& [key,value]:rows) if(key[0]=='Y') assert(value=="1");
     std::cout<<"QFA.11b synch eligibility: scoped rewarded, ineligible, holding, offline, actionable and legacy rows passed\n";
     std::cout<<"QFA.11 synch adapter: compact exact selections, stale sequence, native human acceptance/decline, bot policy, ask consent, replay, unselected quests and busy divider passed\n";
+    assert(AP::Parse("AWQ\t3\tMESH\tm\t1\t1\t1\t"+std::string(125,'f')));
+    assert(!AP::Parse("AWQ\t3\tMESH\tm\t1\t1\t1\t"+std::string(126,'f')));
+    // Fresh five-player mesh, with one quest held only by a bot and one
+    // by a consenting human. Select destinations independently of initiator.
+    WorldSession se; Player e(5,&se); se.headless=true; e.group=&party;
+    party.members.push_back({5,"E"}); ObjectAccessor::players[5]=&e; sessionMgr.sessions[5]=&se;
+#if AWQ_PLAYERBOTS_API
+    PlayerbotAI eai{&e}; playerbotsMgr.ais[5]=&eai; owner.bots[5]=&e;
+#endif
+    config.shareMode="all";
+    for (auto* p:{&a,&b,&c,&d,&e})
+    {p->quests.fill(0); p->status.clear(); p->divider=0; p->eligible=true; p->sameMap=true;}
+    for (uint32 id:{70,71})
+    {
+        Quest q; q.id=id; q.title="Quest "+std::to_string(id); q.questFlags=QUEST_FLAGS_SHARABLE;
+        objectMgr.quests[id]=q;
+        auto* holder=id==70?&b:&c; holder->quests[0]=id; holder->status[id]=QUEST_STATUS_INCOMPLETE;
+    }
+    sa.packets.clear(); sc.packets.clear(); sd.packets.clear();
+    AWStreams mesh;
+    auto meshSettle=[&]{for(int i=0;i<8;++i) mesh.Poll();};
+    push(1,"AWQ\t3\tHELLO\tm\tMANAGE5\task");
+    push(3,"AWQ\t3\tHELLO\th\tMANAGE5\task");
+    push(4,"AWQ\t3\tHELLO\td"); // native-only recipient
+    meshSettle(); auto matrix=collect();
+    assert(matrix.find("SYNCH_MESH")!=std::string::npos);
+    assert(!rows.contains("X2:70") && !rows.contains("X3:71"));
+    assert(rows.at("X4:71")=="from-3");
+    std::set<std::string> meshWanted={"X4:71"};
+#if AWQ_PLAYERBOTS_API
+    assert(rows.at("X1:70")=="from-2" && rows.at("X5:70")=="from-2" && rows.at("X5:71")=="from-3");
+    meshWanted={"X1:70","X5:70","X4:71","X5:71"};
+#endif
+    std::string meshMask; unsigned mn=0,mv=0;
+    for (auto const& [key,value]:rows)
+        if (key[0]=='X' && value.starts_with("from-"))
+        {
+            if (meshWanted.erase(key)) mv|=1u<<(mn%4);
+            if (++mn%4==0) {meshMask+="0123456789abcdef"[mv];mv=0;}
+        }
+    if (mn%4) meshMask+="0123456789abcdef"[mv];
+    assert(meshWanted.empty());
+    push(1,"AWQ\t3\tMESH\tm\t1\t1\t"+std::to_string(seq)+"\t"+meshMask);
+    meshSettle(); auto meshStart=collect();
+#if AWQ_PLAYERBOTS_API
+    assert(InLog(&a,70) && InLog(&e,70) && !InLog(&c,70) && !InLog(&d,70));
+    assert(meshStart.find("X5:70\taccepted")!=std::string::npos);
+#endif
+    assert(!InLog(&d,71) && !d.divider);
+    assert(meshStart.find("X4:71\tpending")!=std::string::npos);
+    // Third-party source explicitly consents to the named recipient.
+    bool meshOffer=false;
+    for(auto const& p:sc.packets) if(p.wire.find("MESH_OFFER\t2\t1\t71\t4")!=std::string::npos)meshOffer=true;
+    assert(meshOffer);
+    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t1\tyes"); meshSettle(); collect();
+    assert(d.divider==3 && !InLog(&d,71)); // human recipient still chooses
+    d.quests[0]=71; d.status[71]=QUEST_STATUS_INCOMPLETE; d.divider=0;
+    meshSettle(); auto meshResult=collect();
+    assert(meshResult.find("X4:71\taccepted")!=std::string::npos);
+#if AWQ_PLAYERBOTS_API
+    assert(!InLog(&e,71)); // separate human-source consent for second recipient
+    assert(meshResult.find("X5:71\tpending")!=std::string::npos);
+    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t2\tyes"); meshSettle(); meshResult=collect();
+    assert(InLog(&e,71) && meshResult.find("X5:71\taccepted")!=std::string::npos);
+#endif
+    assert(meshResult.find("SYNCH_DONE\t1\t1\tdone")!=std::string::npos);
+    assert(!InLog(&a,71) && !InLog(&b,71)); // unselected missing edges untouched
+    std::cout<<"QFA.12 mesh: party-only quest fan-out, exact recipients, source consent, native human acceptance passed\n";
+
 }
