@@ -1233,3 +1233,14 @@ Reasons are read-only observations for this specific relationship, not
 a dump of rewarded history. They update via ordinary atomic deltas and
 do not participate in the operation bitmask. Mutation still revalidates
 native eligibility and policy immediately before the exact action.
+
+### QFA.11d — Detailed Synch eligibility
+
+Clients may negotiate `MANAGE4` / `SYNCH_DETAILS` to receive additional
+read-only Y denial values: `class-restricted`, `race-restricted`,
+`level-restricted`, and `different-map`. Native class, race and level
+checks run with messages disabled after the normal eligibility failure.
+MANAGE3 receives the original reason vocabulary, and older clients remain
+unchanged. No changes to share acceptance or quest eligibility: the
+existing native acceptance path requires both players to be on the same
+map/instance, but does not impose a proximity limit for player quest givers.

@@ -146,6 +146,22 @@ int main()
     settle(); collect();
     assert(rows.at("Y4:60")=="unavailable" && rows.at("Y4:61")=="unavailable");
     d.inWorld=true; c.eligible=true; c.prerequisites=true;
+    push(1,"AWQ\t3\tHELLO\ta4\tMANAGE4\task");
+    c.questClass=false;
+    settle(); auto details=collect();
+    assert(details.find("\tSYNCH_DETAILS\n")!=std::string::npos && rows.at("Y3:61")=="class-restricted");
+    c.questClass=true; c.questRace=false;
+    settle(); collect(); assert(rows.at("Y3:61")=="race-restricted");
+    c.questRace=true; c.questLevel=false;
+    settle(); collect(); assert(rows.at("Y3:61")=="level-restricted");
+    c.questLevel=true; c.sameMap=false;
+    settle(); collect(); assert(rows.at("Y3:61")=="different-map");
+    c.sameMap=true; c.questRace=false;
+    push(1,"AWQ\t3\tHELLO\ta5\tMANAGE3\task");
+    settle(); collect(); assert(rows.at("Y3:61")=="ineligible");
+    c.questRace=true;
+    std::cout<<"QFA.11d detailed eligibility: class, race, level, map and legacy fallbacks passed\n";
+
     push(1,"AWQ\t3\tHELLO\ta3\tMANAGE2\task");
     settle();auto legacy=collect();
     assert(legacy.find("\tSYNCH\n")!=std::string::npos);

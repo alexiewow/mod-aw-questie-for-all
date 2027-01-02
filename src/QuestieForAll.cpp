@@ -677,7 +677,7 @@ namespace
             std::optional<AP::Request> batch;
             ObjectGuid party{};
             uint32 seq = 0, cooldown = 0, idle = 0;
-            bool full = true, management=false, questManagement=false, synch=false, synchStatus=false;
+            bool full = true, management=false, questManagement=false, synch=false, synchStatus=false, synchDetails=false;
             std::optional<SynchJob> synchJob;
             AP::HumanShare humanShare=AP::HumanShare::No;
             std::chrono::steady_clock::time_point presence{};
@@ -766,9 +766,17 @@ namespace
                                     if (dest->GetQuestStatus(id)==QUEST_STATUS_REWARDED)
                                         reason="completed";
                                     else if (reason && std::string_view(reason)=="ineligible")
-                                        if (auto const* quest=sObjectMgr->GetQuestTemplate(id);
-                                            quest && !dest->SatisfyQuestPreviousQuest(quest,false))
-                                            reason="prerequisite";
+                                    {
+                                        if (auto const* quest=sObjectMgr->GetQuestTemplate(id))
+                                        {
+                                            if (s.synchDetails && !dest->SatisfyQuestClass(quest,false)) reason="class-restricted";
+                                            else if (s.synchDetails && !dest->SatisfyQuestRace(quest,false)) reason="race-restricted";
+                                            else if (s.synchDetails && !dest->SatisfyQuestLevel(quest,false)) reason="level-restricted";
+                                            else if (!dest->SatisfyQuestPreviousQuest(quest,false)) reason="prerequisite";
+                                        }
+                                    }
+                                    else if (s.synchDetails && reason && std::string_view(reason)=="cannot-interact" && !dest->IsInMap(receiver))
+                                        reason="different-map";
                                 }
                                 if (!reason || s.synchStatus)
                                     eligibility["Y"+AP::GuidText(member.guid)+":"+std::to_string(id)]=reason?reason:"1";
@@ -1039,7 +1047,7 @@ namespace
             s.metadata = 0;
             s.resetRequired = false;
             SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch)
-                +(s.version==3 ? "\t"+std::to_string(s.generation)+(s.synchStatus?"\tSYNCH_STATUS":s.synch?"\tSYNCH":"") : ""));
+                +(s.version==3 ? "\t"+std::to_string(s.generation)+(s.synchDetails?"\tSYNCH_DETAILS":s.synchStatus?"\tSYNCH_STATUS":s.synch?"\tSYNCH":"") : ""));
         }
         // One logical request, independent per-quest frames. No delay between
         // records, no retry of already delivered rows. Scope is rechecked
@@ -1290,7 +1298,7 @@ namespace
                     {
                         if (req.type==AP::RequestType::Hello)
                         {
-                            s.management=req.management; s.questManagement=req.questManagement; s.synch=req.synch; s.synchStatus=req.synchStatus;
+                            s.management=req.management; s.questManagement=req.questManagement; s.synch=req.synch; s.synchStatus=req.synchStatus; s.synchDetails=req.synchDetails;
                             s.humanShare=req.humanShare;
                             s.presence=std::chrono::steady_clock::now();
                         }
