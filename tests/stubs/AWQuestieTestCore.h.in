@@ -228,8 +228,11 @@ struct Player
     bool HasPendingBind() const {return pendingBind;}
     bool CanInteractWithQuestGiver(Player*) const {return interact;}
     ObjectGuid GetDivider() const {return divider;}
-    bool prerequisites=true;
-    bool CanTakeQuest(Quest const*,bool) const {return eligible && prerequisites;}
+    bool prerequisites=true, questClass=true, questRace=true, questLevel=true;
+    bool CanTakeQuest(Quest const*,bool) const {return eligible && prerequisites && questClass && questRace && questLevel;}
+    bool SatisfyQuestClass(Quest const*,bool) const {return questClass;}
+    bool SatisfyQuestRace(Quest const*,bool) const {return questRace;}
+    bool SatisfyQuestLevel(Quest const*,bool) const {return questLevel;}
     bool SatisfyQuestPreviousQuest(Quest const*,bool) const {return prerequisites;}
     bool SatisfyQuestLog(bool) const {for(auto i:quests) if(!i) return true; return false;}
     bool CanAddQuest(Quest const*,bool) const {return capacity && SatisfyQuestLog(false);}
