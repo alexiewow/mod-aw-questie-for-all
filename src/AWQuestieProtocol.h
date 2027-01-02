@@ -66,7 +66,7 @@ namespace AWQuestie::Protocol
         bool questManagement=false;
         HumanShare humanShare=HumanShare::No;
         bool approved=false;
-        bool synch=false;
+        bool synch=false, synchStatus=false;
         std::uint32_t sequence=0;
         std::string mask{};
     };
@@ -99,7 +99,7 @@ namespace AWQuestie::Protocol
         else if (version==3 && msg.starts_with("PRESENCE\t")) { type=RequestType::Presence; msg.remove_prefix(9); }
         else if (version==3 && msg.starts_with("SYNCH\t")) { type=RequestType::Synch; msg.remove_prefix(6); }
         else return {};
-        bool synch=false;
+        bool synch=false, synchStatus=false;
         std::uint32_t sequence=0;
         std::string mask;
         bool management=false,questManagement=false,approved=false;
@@ -107,14 +107,15 @@ namespace AWQuestie::Protocol
         if (version==3 && type==RequestType::Hello)
         {
             auto fields=Fields(msg,'\t',3);
-            if (fields && ((*fields)[1]=="MANAGE" || (*fields)[1]=="MANAGE2"))
+            if (fields && ((*fields)[1]=="MANAGE" || (*fields)[1]=="MANAGE2" || (*fields)[1]=="MANAGE3"))
             {
                 auto mode=(*fields)[2];
                 if (mode=="ask") humanShare=HumanShare::Ask;
                 else if (mode=="always") humanShare=HumanShare::Always;
                 else if (mode!="no") return {};
                 management=questManagement=true;
-                synch=(*fields)[1]=="MANAGE2";
+                synch=(*fields)[1]!="MANAGE";
+                synchStatus=(*fields)[1]=="MANAGE3";
                 msg=(*fields)[0];
             }
         }
@@ -234,7 +235,7 @@ namespace AWQuestie::Protocol
         req.questManagement=questManagement; req.humanShare=humanShare; req.approved=approved;
         req.partyOnly=partyOnly;
         req.ids=std::move(ids);
-        req.synch=synch; req.sequence=sequence; req.mask=std::move(mask);
+        req.synch=synch; req.synchStatus=synchStatus; req.sequence=sequence; req.mask=std::move(mask);
         return req;
     }
     template<class Guid> struct Inbox

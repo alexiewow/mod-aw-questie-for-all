@@ -128,5 +128,28 @@ int main()
     auto denied=send(3,oldSeq,old);
     assert(d.divider==99 && d.menu.offers==1 && !InLog(&d,60));
     assert(denied.find("busy")!=std::string::npos || denied.find("stale-plan")!=std::string::npos);
+    // Old MANAGE2 clients have no denial rows; extended clients receive
+    // exact live reasons, without making them selectable operations.
+    assert(!rows.contains("Y3:60")); // currently held, Q row is authoritative
+    d.divider=0; d.status[60]=QUEST_STATUS_REWARDED;
+    c.eligible=false;
+    push(1,"AWQ\t3\tHELLO\ta2\tMANAGE3\task");
+    settle();auto extended=collect();
+    assert(extended.find("\tSYNCH_STATUS\n")!=std::string::npos);
+    assert(rows.at("Y4:60")=="completed" && rows.at("Y3:61")=="ineligible");
+    assert(!rows.contains("Y3:60") && rows.contains("Q3:60"));
+    assert(rows.at("Y4:61")=="1");
+    c.prerequisites=false;
+    settle(); collect();
+    assert(rows.at("Y3:61")=="prerequisite");
+    d.inWorld=false;
+    settle(); collect();
+    assert(rows.at("Y4:60")=="unavailable" && rows.at("Y4:61")=="unavailable");
+    d.inWorld=true; c.eligible=true; c.prerequisites=true;
+    push(1,"AWQ\t3\tHELLO\ta3\tMANAGE2\task");
+    settle();auto legacy=collect();
+    assert(legacy.find("\tSYNCH\n")!=std::string::npos);
+    for(auto const& [key,value]:rows) if(key[0]=='Y') assert(value=="1");
+    std::cout<<"QFA.11b synch eligibility: scoped rewarded, ineligible, holding, offline, actionable and legacy rows passed\n";
     std::cout<<"QFA.11 synch adapter: compact exact selections, stale sequence, native human acceptance/decline, bot policy, ask consent, replay, unselected quests and busy divider passed\n";
 }

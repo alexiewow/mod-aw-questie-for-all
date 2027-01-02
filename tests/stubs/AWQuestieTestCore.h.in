@@ -228,7 +228,9 @@ struct Player
     bool HasPendingBind() const {return pendingBind;}
     bool CanInteractWithQuestGiver(Player*) const {return interact;}
     ObjectGuid GetDivider() const {return divider;}
-    bool CanTakeQuest(Quest const*,bool) const {return eligible;}
+    bool prerequisites=true;
+    bool CanTakeQuest(Quest const*,bool) const {return eligible && prerequisites;}
+    bool SatisfyQuestPreviousQuest(Quest const*,bool) const {return prerequisites;}
     bool SatisfyQuestLog(bool) const {for(auto i:quests) if(!i) return true; return false;}
     bool CanAddQuest(Quest const*,bool) const {return capacity && SatisfyQuestLog(false);}
     bool CanShareQuest(uint32) const {return shareable;}

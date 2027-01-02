@@ -1216,3 +1216,20 @@ are not rolled back. Expired/declined/busy outcomes are not reattempted.
 QFA.11 tests cover actual serialized selections and exact results in
 standalone and Playerbots simulations. Real AzerothCore compilation and
 live bot/human tests remain required before merging.
+
+### QFA.11b — Synch eligibility presentation
+
+An optional v3 `HELLO nonce MANAGE3 ask|always|no` negotiates
+`WELCOME ... SYNCH_STATUS`. All existing MANAGE2 clients keep their
+positive-only Y rows and unchanged Synch selection masks. The extended
+catalogue publishes a Y row for each missing holding of a viewer's
+active quest in their current ordinary party. Value `1` remains the
+only actionable share edge. Other values report `completed` (native
+rewarded status), `prerequisite` (native previous-quest check failed),
+`ineligible`, `unavailable`, `busy`, `capacity`, `not-shareable`,
+`source-item-restricted`, `policy-denied`, `cannot-interact`, or
+other existing scope refusals. A Q row denotes a quest already held.
+Reasons are read-only observations for this specific relationship, not
+a dump of rewarded history. They update via ordinary atomic deltas and
+do not participate in the operation bitmask. Mutation still revalidates
+native eligibility and policy immediately before the exact action.

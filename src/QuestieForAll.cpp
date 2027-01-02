@@ -677,7 +677,7 @@ namespace
             std::optional<AP::Request> batch;
             ObjectGuid party{};
             uint32 seq = 0, cooldown = 0, idle = 0;
-            bool full = true, management=false, questManagement=false, synch=false;
+            bool full = true, management=false, questManagement=false, synch=false, synchStatus=false;
             std::optional<SynchJob> synchJob;
             AP::HumanShare humanShare=AP::HumanShare::No;
             std::chrono::steady_clock::time_point presence{};
@@ -742,18 +742,36 @@ namespace
                         if (inserted) it->second=!SharePermission(receiver,source);
                         if (it->second) eligibility["S"+key.substr(1)]="1";
                     }
-                    if (s.synch && SynchQuestAllowed(id) && key.substr(1,colon-1)==AP::GuidText(receiver->GetGUID()))
+                    if (s.synch && (s.synchStatus || SynchQuestAllowed(id)) && key.substr(1,colon-1)==AP::GuidText(receiver->GetGUID()))
                         if (auto* group=OrdinaryParty(receiver))
                             for (auto const& member:group->GetMemberSlots())
                             {
                                 if (member.guid==receiver->GetGUID()) continue;
                                 auto* dest=ObjectAccessor::FindPlayer(member.guid);
-                                if (!RequestEligibility(dest,receiver,id,true))
+                                // Existing holdings are represented by the authoritative Q row.
+                                // The extended Y row describes only missing holdings, never
+                                // exposes any unrelated rewarded quest history.
+                                bool ready=Ready(dest) && dest->GetGroup()==group;
+                                if (ready && InLog(dest,id)) continue;
+                                char const* reason=ready?RequestEligibility(dest,receiver,id,true):"unavailable";
+                                if (!reason && !SynchQuestAllowed(id)) reason="not-shareable";
+                                if (!reason)
                                 {
                                     auto [it,inserted]=outgoingAllowed.try_emplace(member.guid,false);
                                     if (inserted) it->second=!OutgoingPermission(dest);
-                                    if (it->second) eligibility["Y"+AP::GuidText(member.guid)+":"+std::to_string(id)]="1";
+                                    if (!it->second) reason="policy-denied";
                                 }
+                                if (s.synchStatus && ready)
+                                {
+                                    if (dest->GetQuestStatus(id)==QUEST_STATUS_REWARDED)
+                                        reason="completed";
+                                    else if (reason && std::string_view(reason)=="ineligible")
+                                        if (auto const* quest=sObjectMgr->GetQuestTemplate(id);
+                                            quest && !dest->SatisfyQuestPreviousQuest(quest,false))
+                                            reason="prerequisite";
+                                }
+                                if (!reason || s.synchStatus)
+                                    eligibility["Y"+AP::GuidText(member.guid)+":"+std::to_string(id)]=reason?reason:"1";
                             }
                 }
             }
@@ -1021,7 +1039,7 @@ namespace
             s.metadata = 0;
             s.resetRequired = false;
             SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch)
-                +(s.version==3 ? "\t"+std::to_string(s.generation)+(s.synch?"\tSYNCH":"") : ""));
+                +(s.version==3 ? "\t"+std::to_string(s.generation)+(s.synchStatus?"\tSYNCH_STATUS":s.synch?"\tSYNCH":"") : ""));
         }
         // One logical request, independent per-quest frames. No delay between
         // records, no retry of already delivered rows. Scope is rechecked
@@ -1272,7 +1290,7 @@ namespace
                     {
                         if (req.type==AP::RequestType::Hello)
                         {
-                            s.management=req.management; s.questManagement=req.questManagement; s.synch=req.synch;
+                            s.management=req.management; s.questManagement=req.questManagement; s.synch=req.synch; s.synchStatus=req.synchStatus;
                             s.humanShare=req.humanShare;
                             s.presence=std::chrono::steady_clock::now();
                         }
