@@ -17,6 +17,7 @@
 #include "DBCStores.h"
 #include "ReputationMgr.h"
 #include "Group.h"
+#include "GossipDef.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -520,10 +521,11 @@ namespace
         }
         return nullptr;
     }
-    char const* RequestEligibility(Player* receiver,Player* source,uint32 id)
+    char const* RequestEligibility(Player* receiver,Player* source,uint32 id,bool share=false)
     {
+        if (!Ready(receiver)) return "unavailable";
         auto* party=OrdinaryParty(receiver);
-        if (!Human(receiver) || !party || !Ready(source) || source==receiver ||
+        if (!(share ? Ready(receiver) && Human(source) : Human(receiver)) || !party || !Ready(source) || source==receiver ||
             source->GetGroup()!=party || !party->IsMember(source->GetGUID())) return "not-party";
         if (!receiver->IsInMap(source) || receiver->HasPendingBind() ||
             !receiver->CanInteractWithQuestGiver(source)) return "cannot-interact";
@@ -539,6 +541,36 @@ namespace
         if (!receiver->CanTakeQuest(q,false)) return "ineligible";
         if (!receiver->SatisfyQuestLog(false)) return "capacity";
         return nullptr;
+    }
+    // Explicit outgoing sharing observes the same effective bot acceptance
+    // policy as genuine native sharing. Human recipients receive a native
+    // offer and decide for themselves, regardless of addon installation.
+    char const* OutgoingPermission(Player* recipient)
+    {
+        if (!Ready(recipient)) return "unavailable";
+        if (!recipient->GetSession()->IsHeadless()) return nullptr;
+#if AWQ_PLAYERBOTS_API
+        if (!Bots::Verified(recipient)) return "not-playerbot";
+        namespace Share=AWQuestie::Sharing;
+        auto mode=Share::Parse(sConfigMgr->GetOption<std::string>("AWQuestieForAll.BotsAutoAcceptQuests","strategy"));
+        if (!mode || *mode==Share::Mode::Default) return "policy-denied";
+        if (sConfigMgr->GetOption<bool>("AWQuestieForAll.AllowQuestSharePolicyOverride",true))
+            if (auto owner=Bots::Controller(recipient))
+                if (auto preference=Share::Preferences<ObjectGuid>::Get(*owner)) mode=preference;
+        auto* ai=sPlayerbotsMgr.GetPlayerbotAI(recipient);
+        bool strategy=*mode==Share::Mode::Strategy &&
+            (ai->HasStrategy("quest",BOT_STATE_NON_COMBAT) || ai->HasStrategy("accept all quests",BOT_STATE_NON_COMBAT));
+        return Share::Permits(*mode,strategy) ? nullptr : "policy-denied";
+#else
+        return "not-playerbot";
+#endif
+    }
+    // The native acceptance handler can prompt additional party members
+    // for PARTY_ACCEPT quests. Do not include these in an exact-edge batch.
+    bool SynchQuestAllowed(uint32 id)
+    {
+        auto const* quest=sObjectMgr->GetQuestTemplate(id);
+        return quest && !quest->HasFlag(QUEST_FLAGS_PARTY_ACCEPT);
     }
     unsigned AbandonStatus(Player* receiver,Player* source)
     {
@@ -623,6 +655,21 @@ namespace
 
     class AWStreams
     {
+        struct SynchTask
+        {
+            bool outgoing;
+            AP::Request request;
+            std::string holding;
+            ObjectGuid targetSession; // stable roster identity; revalidated before use
+        };
+        struct SynchJob
+        {
+            std::uint64_t operation;
+            std::vector<SynchTask> tasks;
+            std::size_t next=0;
+            bool waiting=false, nativeOffer=false;
+            std::chrono::steady_clock::time_point expires, offerDeadline{};
+        };
         struct Stream
         {
             std::string nonce;
@@ -630,7 +677,8 @@ namespace
             std::optional<AP::Request> batch;
             ObjectGuid party{};
             uint32 seq = 0, cooldown = 0, idle = 0;
-            bool full = true, management=false, questManagement=false;
+            bool full = true, management=false, questManagement=false, synch=false;
+            std::optional<SynchJob> synchJob;
             AP::HumanShare humanShare=AP::HumanShare::No;
             std::chrono::steady_clock::time_point presence{};
             unsigned version = 1;
@@ -675,6 +723,7 @@ namespace
             auto view=BuildAWView(receiver,s.version,metadata,s.management);
             if (!s.questManagement) return view;
             AP::Records eligibility;
+            std::map<ObjectGuid,bool> outgoingAllowed,requestAllowed;
             for (auto& [key,value]:view.records)
             {
                 if (key.starts_with("M"))
@@ -687,15 +736,41 @@ namespace
                     auto colon=key.find(':');
                     auto* source=AbandonTarget(receiver,key.substr(1,colon-1));
                     auto id=static_cast<uint32>(std::stoul(key.substr(colon+1)));
-                    if (!RequestEligibility(receiver,source,id) && !SharePermission(receiver,source))
-                        eligibility["S"+key.substr(1)]="1";
+                    if (!RequestEligibility(receiver,source,id))
+                    {
+                        auto [it,inserted]=requestAllowed.try_emplace(source->GetGUID(),false);
+                        if (inserted) it->second=!SharePermission(receiver,source);
+                        if (it->second) eligibility["S"+key.substr(1)]="1";
+                    }
+                    if (s.synch && SynchQuestAllowed(id) && key.substr(1,colon-1)==AP::GuidText(receiver->GetGUID()))
+                        if (auto* group=OrdinaryParty(receiver))
+                            for (auto const& member:group->GetMemberSlots())
+                            {
+                                if (member.guid==receiver->GetGUID()) continue;
+                                auto* dest=ObjectAccessor::FindPlayer(member.guid);
+                                if (!RequestEligibility(dest,receiver,id,true))
+                                {
+                                    auto [it,inserted]=outgoingAllowed.try_emplace(member.guid,false);
+                                    if (inserted) it->second=!OutgoingPermission(dest);
+                                    if (it->second) eligibility["Y"+AP::GuidText(member.guid)+":"+std::to_string(id)]="1";
+                                }
+                            }
                 }
             }
             view.records.insert(eligibility.begin(),eligibility.end());
             return view;
         }
-        void Result(Player* receiver,Stream const& s,AP::Request const& req,char const* status)
+        void Result(Player* receiver,Stream& s,AP::Request const& req,char const* status)
         {
+            if (req.synch)
+            {
+                SendAW(receiver,AP::WirePrefix(3)+"SYNCH_RESULT\t"+std::to_string(s.epoch)+"\t"+
+                    std::to_string(req.operation)+"\t"+(req.approved?"Y":"S")+req.targets.front().guid+":"+
+                    std::to_string(req.quest)+"\t"+status);
+                if (s.synchJob && s.synchJob->operation==req.operation && std::string_view(status)!="pending")
+                    s.synchJob->waiting=false;
+                return;
+            }
             SendAW(receiver,AP::WirePrefix(s.version)+"OP_RESULT\t"+std::to_string(s.epoch)+"\t"+
                 std::to_string(req.operation)+"\t"+std::to_string(req.quest)+"\t"+req.targets.front().guid+"\t"+status);
         }
@@ -720,9 +795,9 @@ namespace
                 WithoutTimer(row->second)!=WithoutTimer(instance->second.value)) return "stale-instance";
             return nullptr;
         }
-        char const* AcceptRequestedQuest(Player* receiver,Player* source,uint32 id)
+        char const* AcceptRequestedQuest(Player* receiver,Player* source,uint32 id,bool share=false)
         {
-            if (auto error=RequestEligibility(receiver,source,id)) return error;
+            if (auto error=RequestEligibility(receiver,source,id,share)) return error;
             auto const* quest=sObjectMgr->GetQuestTemplate(id);
             if (!source->CanShareQuest(id)) return "not-shareable";
             if (!receiver->CanAddQuest(quest,false)) return "capacity";
@@ -738,9 +813,12 @@ namespace
         void ExecuteQuestRequest(Player* receiver,Stream& s,AP::Request const& req)
         {
             if (!s.questManagement || req.epoch!=s.epoch) {Result(receiver,s,req,"not-negotiated"); return;}
-            if (req.operation<=s.lastOperation) {Result(receiver,s,req,"replay"); return;}
-            s.lastOperation=req.operation;
-            if (std::chrono::steady_clock::now()-req.received>AP::OperationLifetime) {Result(receiver,s,req,"expired"); return;}
+            if (!req.synch)
+            {
+                if (req.operation<=s.lastOperation || s.synchJob) {Result(receiver,s,req,s.synchJob?"busy":"replay"); return;}
+                s.lastOperation=req.operation;
+                if (std::chrono::steady_clock::now()-req.received>AP::OperationLifetime) {Result(receiver,s,req,"expired"); return;}
+            }
             Player* source=nullptr;
             if (auto error=ValidateQuestRequest(receiver,s,req,source)) {Result(receiver,s,req,error); return;}
             for (auto const& [ticket,p]:pendingShares)
@@ -767,6 +845,9 @@ namespace
             auto stream=streams.find(p.requester);
             if (!Human(requester) || stream==streams.end() || stream->second.epoch!=p.request.epoch) return;
             auto& original=stream->second;
+            if (p.request.synch && (!original.synchJob || original.synchJob->operation!=p.request.operation ||
+                std::chrono::steady_clock::now()>original.synchJob->expires))
+            {Result(requester,original,p.request,"expired"); return;}
             if (!reply.approved) {Result(requester,original,p.request,"declined"); return;}
             if (std::chrono::steady_clock::now()>p.expires) {Result(requester,original,p.request,"expired"); return;}
             Player* source=nullptr;
@@ -795,10 +876,135 @@ namespace
                 else ++it;
             }
         }
+        void SynchDone(Player* receiver,Stream& s,std::uint64_t operation,char const* status)
+        {
+            SendAW(receiver,AP::WirePrefix(3)+"SYNCH_DONE\t"+std::to_string(s.epoch)+"\t"+
+                std::to_string(operation)+"\t"+status);
+        }
+        void StartSynch(Player* receiver,Stream& s,AP::Request const& req)
+        {
+            auto reject=[&](char const* reason){SynchDone(receiver,s,req.operation,reason);};
+            if (!s.synch || req.epoch!=s.epoch || s.party!=PartyIdentity(receiver) || !s.party ||
+                s.resetRequired || s.generation!=metadataGeneration) {reject("stale-scope"); return;}
+            if (s.synchJob || s.full || !s.frames.empty()) {reject("busy"); return;}
+            if (req.operation<=s.lastOperation) {reject("replay"); return;}
+            s.lastOperation=req.operation;
+            if (req.sequence!=s.seq || std::chrono::steady_clock::now()-req.received>AP::OperationLifetime)
+            {reject("stale-plan"); return;}
+            DrainEvents();
+            auto live=BuildAWView(receiver,s.version,0,s.management);
+            if (live.scope!=s.scope || s.resetRequired) {reject("stale-scope"); return;}
+            std::vector<std::string> keys;
+            for (auto const& [key,value]:s.published)
+                if ((key.starts_with("S") || key.starts_with("Y")) && value=="1") keys.push_back(key);
+            if (keys.empty() || keys.size()>200 || req.mask.size()!=(keys.size()+3)/4)
+            {reject("invalid-selection"); return;}
+            std::vector<SynchTask> tasks;
+            std::set<uint32> requested;
+            for (std::size_t i=0;i<req.mask.size()*4;++i)
+            {
+                auto ch=req.mask[i/4]; auto nibble=ch<='9'?ch-'0':ch-'a'+10;
+                if (!(nibble & (1u<<(i%4)))) continue;
+                if (i>=keys.size()) {reject("invalid-selection"); return;}
+                auto const& key=keys[i];
+                bool outgoing=key[0]=='Y'; auto colon=key.find(':');
+                auto guid=key.substr(1,colon-1);
+                uint32 id=static_cast<uint32>(std::stoul(key.substr(colon+1)));
+                if (!SynchQuestAllowed(id)) {reject("not-shareable"); return;}
+                if (!outgoing && !requested.insert(id).second) {reject("invalid-selection"); return;}
+                auto* dest=AbandonTarget(receiver,guid);
+                auto holder="Q"+(outgoing?AP::GuidText(receiver->GetGUID()):guid)+":"+std::to_string(id);
+                auto tracked=s.instances.tracked.find(holder);
+                auto row=live.records.find(holder);
+                if (!dest || tracked==s.instances.tracked.end() || row==live.records.end() ||
+                    tracked->second.changed || WithoutTimer(row->second)!=WithoutTimer(tracked->second.value))
+                {reject("stale-plan"); return;}
+                AP::Request action=req;
+                action.quest=id; action.approved=outgoing; action.synch=true;
+                action.targets={{guid,tracked->second.token,tracked->second.revision}};
+                tasks.push_back({outgoing,std::move(action),holder,dest->GetGUID()});
+            }
+            if (tasks.empty()) {reject("invalid-selection"); return;}
+            // Outgoing first, as displayed; request sources are explicitly
+            // selected, never substituted. No unselected party broadcast.
+            std::stable_sort(tasks.begin(),tasks.end(),[](auto const& a,auto const& b){
+                if (a.outgoing!=b.outgoing) return a.outgoing>b.outgoing;
+                auto const* qa=sObjectMgr->GetQuestTemplate(a.request.quest);
+                auto const* qb=sObjectMgr->GetQuestTemplate(b.request.quest);
+                if (qa->GetQuestLevel()!=qb->GetQuestLevel()) return qa->GetQuestLevel()<qb->GetQuestLevel();
+                if (qa->GetTitle()!=qb->GetTitle()) return qa->GetTitle()<qb->GetTitle();
+                return a.request.quest<b.request.quest;
+            });
+            s.synchJob=SynchJob{req.operation,std::move(tasks),0,false,false,
+                std::chrono::steady_clock::now()+std::chrono::minutes(5)};
+        }
+        void ProcessSynch(Player* receiver,Stream& s,std::size_t& budget)
+        {
+            if (!s.synchJob || !budget) return;
+            auto& job=*s.synchJob;
+            auto now=std::chrono::steady_clock::now();
+            if (now>job.expires || s.resetRequired || s.party!=PartyIdentity(receiver))
+            {
+                // Retire any queued consent ticket without performing it.
+                for (auto it=pendingShares.begin();it!=pendingShares.end();)
+                    if (it->second.requester==receiver->GetGUID() && it->second.request.synch && it->second.request.operation==job.operation)
+                        it=pendingShares.erase(it);
+                    else ++it;
+                SynchDone(receiver,s,job.operation,now>job.expires?"expired":"stale-scope");
+                s.synchJob.reset(); --budget; return;
+            }
+            if (job.nativeOffer)
+            {
+                auto const& task=job.tasks[job.next-1];
+                auto* dest=AbandonTarget(receiver,task.request.targets.front().guid);
+                char const* status=nullptr;
+                if (!Ready(dest)) status="unavailable";
+                else if (InLog(dest,task.request.quest)) status="accepted";
+                else if (dest->GetDivider()!=receiver->GetGUID()) status="declined";
+                else if (now>job.offerDeadline) status="unanswered";
+                if (!status) return;
+                job.nativeOffer=false; Result(receiver,s,task.request,status); --budget;
+            }
+            if (job.waiting || s.full || !s.frames.empty()) return;
+            for (unsigned count=0;count<8 && budget && job.next<job.tasks.size() && !job.waiting;++count)
+            {
+                auto const& task=job.tasks[job.next++];
+                auto const& req=task.request;
+                --budget;
+                job.waiting=true;
+                if (!SynchQuestAllowed(req.quest)) {Result(receiver,s,req,"not-shareable"); continue;}
+                if (!task.outgoing) {ExecuteQuestRequest(receiver,s,req); continue;}
+                DrainEvents();
+                auto tracked=s.instances.tracked.find(task.holding);
+                auto* dest=AbandonTarget(receiver,req.targets.front().guid);
+                if (!dest || dest->GetGUID()!=task.targetSession || s.resetRequired ||
+                    s.party!=PartyIdentity(receiver) ||
+                    tracked==s.instances.tracked.end() || tracked->second.changed ||
+                    tracked->second.token!=req.targets.front().token || !InLog(receiver,req.quest))
+                {Result(receiver,s,req,"stale-instance"); continue;}
+                if (auto error=RequestEligibility(dest,receiver,req.quest,true)) {Result(receiver,s,req,error); continue;}
+                if (auto error=OutgoingPermission(dest)) {Result(receiver,s,req,error); continue;}
+                if (dest->GetSession()->IsHeadless())
+                {Result(receiver,s,req,AcceptRequestedQuest(dest,receiver,req.quest,true)); continue;}
+                auto const* quest=sObjectMgr->GetQuestTemplate(req.quest);
+                if (!receiver->CanShareQuest(req.quest) || !dest->CanAddQuest(quest,false))
+                {Result(receiver,s,req,"not-shareable"); continue;}
+                // Target one human with an ordinary native offer. Never
+                // auto-accept for them or overwrite/clear a native divider.
+                receiver->SendPushToPartyResponse(dest,QUEST_PARTY_MSG_SHARING_QUEST);
+                dest->SetDivider(receiver->GetGUID());
+                dest->PlayerTalkClass->SendQuestGiverQuestDetails(quest,dest->GetGUID(),true);
+                job.nativeOffer=true; job.offerDeadline=now+std::chrono::seconds(30);
+                Result(receiver,s,req,"pending");
+            }
+            if (job.next==job.tasks.size() && !job.waiting && budget)
+            {SynchDone(receiver,s,job.operation,"done"); s.synchJob.reset(); --budget;}
+        }
         void Reset(Player* player, Stream& s)
         {
             s.epoch = ++epochCounter;
             s.lastOperation=0;
+            s.synchJob.reset();
             s.lastBatch=0;
             s.batch.reset();
             s.generation=metadataGeneration;
@@ -815,7 +1021,7 @@ namespace
             s.metadata = 0;
             s.resetRequired = false;
             SendAW(player, AP::WirePrefix(s.version)+"WELCOME\t" + s.nonce + "\t" + std::to_string(s.epoch)
-                +(s.version==3 ? "\t"+std::to_string(s.generation) : ""));
+                +(s.version==3 ? "\t"+std::to_string(s.generation)+(s.synch?"\tSYNCH":"") : ""));
         }
         // One logical request, independent per-quest frames. No delay between
         // records, no retry of already delivered rows. Scope is rechecked
@@ -945,6 +1151,7 @@ namespace
             char const* common=nullptr;
             if (req.epoch!=s.epoch || req.nonce!=s.nonce || s.version<2) common="stale-epoch";
             else if (!s.management) common="not-negotiated";
+            else if (s.synchJob) common="busy";
             else if (req.operation<=s.lastOperation) common="replay";
             else
             {
@@ -1032,6 +1239,8 @@ namespace
                     }
                     else if (req.type==AP::RequestType::QuestRequest)
                     { ExecuteQuestRequest(receiver,s,req); --budget; }
+                    else if (req.type==AP::RequestType::Synch)
+                    { StartSynch(receiver,s,req); --budget; }
                     else if (req.type==AP::RequestType::ShareReply)
                     { ExecuteShareReply(receiver,s,req); --budget; }
                     else if (req.type == AP::RequestType::Policy)
@@ -1063,7 +1272,7 @@ namespace
                     {
                         if (req.type==AP::RequestType::Hello)
                         {
-                            s.management=req.management; s.questManagement=req.questManagement;
+                            s.management=req.management; s.questManagement=req.questManagement; s.synch=req.synch;
                             s.humanShare=req.humanShare;
                             s.presence=std::chrono::steady_clock::now();
                         }
@@ -1085,6 +1294,13 @@ namespace
                 }
                 s.scope = view.scope;
                 if (!budget) continue;
+                if (s.synchJob)
+                {
+                    ProcessSynch(receiver,s,budget);
+                    if (!budget) continue;
+                    // Native actions can change the catalogue in this same poll.
+                    view=View(receiver,s,s.metadata);
+                }
                 if (s.frames.empty())
                 {
                     if (s.version >= 2)

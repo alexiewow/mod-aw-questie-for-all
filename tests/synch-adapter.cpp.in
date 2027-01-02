@@ -1,0 +1,132 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    config.awqp=true; config.automatic=false; config.shareMode="all";
+    WorldSession sa,sb,sc,sd;
+    Player a(1,&sa),b(2,&sb),c(3,&sc),d(4,&sd);
+    sb.headless=true;
+    Group party; party.members={{1,"A"},{2,"B"},{3,"C"},{4,"D"}};
+    a.group=b.group=c.group=d.group=&party;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd}};
+#if AWQ_PLAYERBOTS_API
+    PlayerbotAI bai{&b};
+    PlayerbotMgr owner{&a,{{2,&b}}};
+    playerbotsMgr.ais={{2,&bai}}; playerbotsMgr.managers={{1,&owner}};
+#endif
+    for (uint32 id=60;id<=64;++id)
+    {
+        Quest q; q.id=id; q.questFlags=QUEST_FLAGS_SHARABLE; objectMgr.quests[id]=q;
+        auto* player=id<62?&a:id==62?&b:&c;
+        player->quests[id-60]=id; player->status[id]=QUEST_STATUS_INCOMPLETE;
+    }
+    AWStreams streams;
+    auto push=[&](ObjectGuid who,std::string wire)
+    {auto r=AP::Parse(wire);assert(r);AP::Inbox<ObjectGuid>::Push(who,std::move(*r));};
+    auto settle=[&]{for(int i=0;i<5;++i) streams.Poll();};
+    AP::Records rows;
+    unsigned seq=0; std::string chunks;
+    auto collect=[&]{
+        std::string output;
+        for(auto const& packet:sa.packets)
+        {
+            auto const& line=packet.wire; output+=line+"\n";
+            if (line.starts_with("AWQ\t3\tBEGIN\t"))
+            {
+                auto f=AP::Fields(line,'\t',7);assert(f);
+                seq=static_cast<unsigned>(std::stoul(std::string((*f)[4])));
+                chunks.clear(); if ((*f)[5]=="F") rows.clear();
+            }
+            else if (line.starts_with("AWQ\t3\tCHUNK\t"))
+            {
+                auto f=AP::Fields(line,'\t',7);assert(f);chunks+=(*f)[6];
+            }
+            else if (line.starts_with("AWQ\t3\tEND\t"))
+            {
+                std::size_t at=0;
+                while(at<chunks.size())
+                {
+                    auto end=chunks.find('|',at);assert(end!=std::string::npos);
+                    auto eq=chunks.find('=',at);assert(eq<end);
+                    auto key=chunks.substr(at,eq-at);
+                    auto value=chunks.substr(eq+1,end-eq-1);
+                    if (value.empty()) rows.erase(key); else rows[key]=value;
+                    at=end+1;
+                }
+                chunks.clear();
+            }
+        }
+        sa.packets.clear();return output;
+    };
+    auto mask=[&](std::set<std::string> desired)
+    {
+        std::string m;unsigned n=0,v=0;
+        for(auto const& [k,value]:rows)
+        {
+            if (k[0]!='S' && k[0]!='Y') continue;
+            assert(value=="1");
+            if (desired.erase(k)) v|=1u<<(n%4);
+            if (++n%4==0) {m+="0123456789abcdef"[v];v=0;}
+        }
+        if(n%4)m+="0123456789abcdef"[v];
+        assert(desired.empty());return m;
+    };
+    auto send=[&](unsigned operation,unsigned sequence,std::string const& bits)
+    {push(1,"AWQ\t3\tSYNCH\ta\t1\t"+std::to_string(operation)+"\t"+std::to_string(sequence)+"\t"+bits);settle();return collect();};
+    assert(!AP::Parse("AWQ\t3\tSYNCH\ta\t1\t1\t1\tz"));
+    assert(!AP::Parse("AWQ\t3\tSYNCH\ta\t1\t1\t0\t1"));
+    assert(!AP::Parse("AWQ\t3\tSYNCH\ta\t1\t1\t1\t"+std::string(51,'f')));
+    assert(AP::Parse("AWQ\t3\tSYNCH\ta\t1\t1\t1\t"+std::string(50,'f')));
+    push(1,"AWQ\t3\tHELLO\ta\tMANAGE2\task");
+    push(3,"AWQ\t3\tHELLO\tc\tMANAGE\task");
+    push(4,"AWQ\t3\tHELLO\td"); // no management: still receives native outgoing shares
+    settle(); auto first=collect();
+    assert(first.find("\tSYNCH\n")!=std::string::npos);
+    assert(rows.contains("Y3:60") && rows.contains("Y4:61") && rows.contains("S3:63"));
+    std::set<std::string> selection={"Y3:60","Y4:61","S3:63"};
+#if AWQ_PLAYERBOTS_API
+    assert(rows.contains("Y2:60") && rows.contains("S2:62"));
+    selection.insert("Y2:60");selection.insert("S2:62");
+#else
+    assert(!rows.contains("Y2:60") && !rows.contains("S2:62"));
+#endif
+    auto bits=mask(selection); auto before=seq;
+    assert(send(1,before+1,bits).find("stale-plan")!=std::string::npos);
+    auto firstResult=send(2,seq,bits);
+    assert(c.menu.offers==1 && c.menu.lastQuest==60 && c.divider==1 && !InLog(&c,60));
+    assert(d.menu.offers==0 && !InLog(&a,63));
+#if AWQ_PLAYERBOTS_API
+    assert(InLog(&b,60) && !InLog(&b,61) && sb.acceptCalls==1);
+    assert(firstResult.find("Y2:60\taccepted")!=std::string::npos);
+#endif
+    // Human accepts native offer, then another human declines theirs.
+    c.quests[0]=60;c.status[60]=QUEST_STATUS_INCOMPLETE;c.divider=0;
+    settle();auto second=collect();
+    assert(second.find("Y3:60\taccepted")!=std::string::npos);
+    assert(d.menu.offers==1 && d.menu.lastQuest==61 && d.divider==1 && !InLog(&d,61));
+    d.divider=0;settle();auto third=collect();
+    assert(third.find("Y4:61\tdeclined")!=std::string::npos);
+    assert(third.find("S3:63\tpending")!=std::string::npos && !InLog(&a,63));
+    bool offer=false;
+    for(auto const& p:sc.packets) if(p.wire.find("SHARE_OFFER\t2\t1\t63\t1")!=std::string::npos)offer=true;
+    assert(offer);
+    push(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t1\tyes");settle();auto done=collect();
+    assert(done.find("S3:63\taccepted")!=std::string::npos && done.find("SYNCH_DONE\t1\t2\tdone")!=std::string::npos);
+    assert(InLog(&a,63) && !InLog(&a,64) && !InLog(&c,61) && !InLog(&d,60));
+#if AWQ_PLAYERBOTS_API
+    assert(InLog(&a,62));
+    config.shareMode="no";settle();collect();assert(!rows.contains("Y2:61"));
+#endif
+    assert(send(2,seq,mask({"S3:64"})).find("replay")!=std::string::npos);
+    assert(!InLog(&a,64));
+    // Native busy dividers are neither overwritten nor cleared.
+    auto old=mask({"Y4:60"}); auto oldSeq=seq;
+    d.divider=99;
+    auto denied=send(3,oldSeq,old);
+    assert(d.divider==99 && d.menu.offers==1 && !InLog(&d,60));
+    assert(denied.find("busy")!=std::string::npos || denied.find("stale-plan")!=std::string::npos);
+    std::cout<<"QFA.11 synch adapter: compact exact selections, stale sequence, native human acceptance/decline, bot policy, ask consent, replay, unselected quests and busy divider passed\n";
+}

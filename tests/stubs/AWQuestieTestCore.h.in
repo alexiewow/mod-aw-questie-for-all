@@ -25,7 +25,7 @@ constexpr uint32 QUEST_SPECIAL_FLAGS_KILL = 1, QUEST_SPECIAL_FLAGS_CAST = 2, QUE
 enum QuestStatus { QUEST_STATUS_NONE, QUEST_STATUS_INCOMPLETE, QUEST_STATUS_COMPLETE, QUEST_STATUS_FAILED, QUEST_STATUS_REWARDED };
 enum ChatMsg { CHAT_MSG_WHISPER, CHAT_MSG_PARTY, CHAT_MSG_PARTY_LEADER, CHAT_MSG_RAID };
 enum { LANG_ADDON, SEC_GAMEMASTER, CONFIG_ADDON_CHANNEL, CMSG_QUESTLOG_REMOVE_QUEST, CMSG_QUESTGIVER_ACCEPT_QUEST };
-constexpr uint32 QUEST_FLAGS_SHARABLE=8;
+constexpr uint32 QUEST_FLAGS_SHARABLE=8, QUEST_FLAGS_PARTY_ACCEPT=2;
 
 struct QuestLocale
 {
@@ -199,6 +199,12 @@ struct ReputationMgr
     { auto it=values.find(entry->ID); return it==values.end()?nullptr:&it->second; }
     int32 GetReputation(FactionEntry const* entry) const { return values.at(entry->ID); }
 };
+constexpr unsigned QUEST_PARTY_MSG_SHARING_QUEST=0;
+struct TestPlayerMenu
+{
+    unsigned offers=0; uint32 lastQuest=0;
+    void SendQuestGiverQuestDetails(Quest const* q,ObjectGuid,bool) {++offers;lastQuest=q->GetQuestId();}
+};
 struct Player
 {
     ObjectGuid guid;
@@ -214,6 +220,9 @@ struct Player
     uint32 money=0;
     unsigned nativeQuestItems=0, nativeTimed=0;
     ObjectGuid divider=0;
+    TestPlayerMenu menu; TestPlayerMenu* PlayerTalkClass=&menu;
+    void SetDivider(ObjectGuid g=0) {divider=g;}
+    void SendPushToPartyResponse(Player const*,unsigned) const {}
     bool sameMap=true, pendingBind=false, interact=true, eligible=true, capacity=true, shareable=true;
     bool IsInMap(Player* other) const {return sameMap && other->sameMap;}
     bool HasPendingBind() const {return pendingBind;}

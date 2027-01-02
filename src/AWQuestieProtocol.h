@@ -21,7 +21,7 @@ namespace AWQuestie::Protocol
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
     inline std::string WirePrefix(unsigned version)
     { return version == 3 ? "AWQ\t3\t" : version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
-    enum class RequestType { Hello, Resync, Meta, Policy, Abandon, MetaBatch, QuestRequest, ShareReply, Presence };
+    enum class RequestType { Hello, Resync, Meta, Policy, Abandon, MetaBatch, QuestRequest, ShareReply, Presence, Synch };
     struct AbandonTarget
     {
         std::string guid;
@@ -66,6 +66,9 @@ namespace AWQuestie::Protocol
         bool questManagement=false;
         HumanShare humanShare=HumanShare::No;
         bool approved=false;
+        bool synch=false;
+        std::uint32_t sequence=0;
+        std::string mask{};
     };
     inline bool IsHandshake(RequestType type)
     { return type==RequestType::Hello || type==RequestType::Resync; }
@@ -75,7 +78,7 @@ namespace AWQuestie::Protocol
     {
         if (incoming.type==RequestType::Presence && old.type!=RequestType::Presence) return true;
         if (IsHandshake(old.type) && !IsHandshake(incoming.type)) return true;
-        if ((old.type==RequestType::Abandon || old.type==RequestType::QuestRequest || old.type==RequestType::ShareReply) && !IsHandshake(incoming.type)) return true;
+        if ((old.type==RequestType::Abandon || old.type==RequestType::QuestRequest || old.type==RequestType::ShareReply || old.type==RequestType::Synch) && !IsHandshake(incoming.type)) return true;
         return old.type==RequestType::Policy && (incoming.type==RequestType::Meta || incoming.type==RequestType::MetaBatch);
     }
     inline std::optional<Request> Parse(std::string_view msg)
@@ -94,19 +97,24 @@ namespace AWQuestie::Protocol
         else if (version==3 && msg.starts_with("REQUEST\t")) { type=RequestType::QuestRequest; msg.remove_prefix(8); }
         else if (version==3 && msg.starts_with("SHARE_REPLY\t")) { type=RequestType::ShareReply; msg.remove_prefix(12); }
         else if (version==3 && msg.starts_with("PRESENCE\t")) { type=RequestType::Presence; msg.remove_prefix(9); }
+        else if (version==3 && msg.starts_with("SYNCH\t")) { type=RequestType::Synch; msg.remove_prefix(6); }
         else return {};
+        bool synch=false;
+        std::uint32_t sequence=0;
+        std::string mask;
         bool management=false,questManagement=false,approved=false;
         HumanShare humanShare=HumanShare::No;
         if (version==3 && type==RequestType::Hello)
         {
             auto fields=Fields(msg,'\t',3);
-            if (fields && (*fields)[1]=="MANAGE")
+            if (fields && ((*fields)[1]=="MANAGE" || (*fields)[1]=="MANAGE2"))
             {
                 auto mode=(*fields)[2];
                 if (mode=="ask") humanShare=HumanShare::Ask;
                 else if (mode=="always") humanShare=HumanShare::Always;
                 else if (mode!="no") return {};
                 management=questManagement=true;
+                synch=(*fields)[1]=="MANAGE2";
                 msg=(*fields)[0];
             }
         }
@@ -174,6 +182,17 @@ namespace AWQuestie::Protocol
             if (type==RequestType::QuestRequest && targets.size()!=1) return {};
             msg=(*fields)[0];
         }
+        if (type==RequestType::Synch)
+        {
+            auto fields=Fields(msg,'\t',5);
+            std::uint64_t seq=0;
+            if (!fields || !Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation) ||
+                !Decimal((*fields)[3],seq) || seq>UINT32_MAX) return {};
+            auto bits=(*fields)[4];
+            if (bits.empty() || bits.size()>50 || bits.find_first_not_of("0123456789abcdef")!=std::string_view::npos)
+                return {};
+            sequence=static_cast<std::uint32_t>(seq); mask=bits; msg=(*fields)[0];
+        }
         if (type==RequestType::Presence)
         {
             auto fields=Fields(msg,'\t',2);
@@ -215,6 +234,7 @@ namespace AWQuestie::Protocol
         req.questManagement=questManagement; req.humanShare=humanShare; req.approved=approved;
         req.partyOnly=partyOnly;
         req.ids=std::move(ids);
+        req.synch=synch; req.sequence=sequence; req.mask=std::move(mask);
         return req;
     }
     template<class Guid> struct Inbox
