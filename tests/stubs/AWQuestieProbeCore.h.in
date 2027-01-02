@@ -88,6 +88,7 @@ struct Quest
 {
     uint32 id=0,sourceItem=0;
     uint32 GetSrcItemId() const { return sourceItem; }
+    std::string GetTitle() const { return std::to_string(id); }
 };
 struct ItemTemplate { uint32 SellPrice=0; };
 struct ObjectMgr
@@ -156,6 +157,7 @@ struct Player
     std::array<uint32,MAX_QUEST_LOG_SIZE> quests{};
     Player(ObjectGuid g, WorldSession* s) : guid(g), session(s) { s->player = this; }
     ObjectGuid GetGUID() const { return guid; }
+    std::string GetName() const { return std::to_string(guid.GetCounter()); }
     ObjectGuid GetDivider() const { return divider; }
     WorldSession* GetSession() const { return session; }
     bool IsInWorld() const { return inWorld; }
@@ -206,7 +208,7 @@ inline void WorldSession::HandleQuestPushResult(WorldPackets::Quest::QuestPushRe
 }
 struct Config
 {
-    bool enabled = true, probe = true, awqp = false, shareOverride=true;
+    bool enabled = true, probe = true, awqp = false, shareOverride=true, shareFeedback=true;
     std::string shareMode="strategy";
     template<class T> T GetOption(char const* key, T fallback) const
     {
@@ -218,6 +220,7 @@ struct Config
             if (std::string_view(key) == "AWQuestieForAll.DevelopmentProbe") return probe;
             if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
             if (std::string_view(key)=="AWQuestieForAll.AllowQuestSharePolicyOverride") return shareOverride;
+            if (std::string_view(key)=="AWQuestieForAll.BotsAnnounceQuestShares") return shareFeedback;
             return fallback;
         }
     }

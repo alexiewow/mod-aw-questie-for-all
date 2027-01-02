@@ -2,6 +2,7 @@
 // request can nominate a bot, sharer or quest to accept.
 #include "AWQuestieSharePolicy.h"
 #include "AWQuestieBotAccess.h"
+#include "AWQuestieBotFeedback.h"
 #include "Config.h"
 #include "Group.h"
 #include "Log.h"
@@ -102,6 +103,7 @@ namespace
             response.Read();
             bot->GetSession()->HandleQuestPushResult(response);
             decline=bot->GetDivider()==ObjectGuid{} ? "cleared" : "not-cleared";
+            AWQuestie::BotFeedback::ShareResult(bot,sharer,offer.quest,reason);
             return reason;
         };
         if (overrideAllowed)
@@ -128,7 +130,9 @@ namespace
         // Actual active slot, not the native handler's void return or ACK.
         // The native handler may decline; do not retry, clear divider, or
         // write quest state directly.
-        return Holds(bot,offer.quest) ? "accepted" : "native-not-held";
+        auto const* result=Holds(bot,offer.quest) ? "accepted" : "native-not-held";
+        AWQuestie::BotFeedback::ShareResult(bot,sharer,offer.quest,result);
+        return result;
     }
     void ProcessReady(Share::Clock::time_point now)
     {

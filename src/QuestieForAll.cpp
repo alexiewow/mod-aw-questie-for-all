@@ -3,6 +3,7 @@
 #include "AWQuestieMetadataCache.h"
 #include "AWQuestieAbandon.h"
 #include "AWQuestieBotAccess.h"
+#include "AWQuestieBotFeedback.h"
 #if AWQ_PLAYERBOTS_API
 #include "QuestPackets.h"
 #endif
@@ -1008,10 +1009,15 @@ namespace
                     tracked==s.instances.tracked.end() || tracked->second.changed ||
                     tracked->second.token!=req.targets.front().token || !InLog(receiver,req.quest))
                 {Result(receiver,s,req,"stale-instance"); continue;}
-                if (auto error=RequestEligibility(dest,receiver,req.quest,true)) {Result(receiver,s,req,error); continue;}
-                if (auto error=OutgoingPermission(dest)) {Result(receiver,s,req,error); continue;}
+                auto finishShare=[&](char const* status)
+                {
+                    AWQuestie::BotFeedback::ShareResult(dest,receiver,req.quest,status);
+                    Result(receiver,s,req,status);
+                };
+                if (auto error=RequestEligibility(dest,receiver,req.quest,true)) {finishShare(error); continue;}
+                if (auto error=OutgoingPermission(dest)) {finishShare(error); continue;}
                 if (dest->GetSession()->IsHeadless())
-                {Result(receiver,s,req,AcceptRequestedQuest(dest,receiver,req.quest,true)); continue;}
+                {finishShare(AcceptRequestedQuest(dest,receiver,req.quest,true)); continue;}
                 auto const* quest=sObjectMgr->GetQuestTemplate(req.quest);
                 if (!receiver->CanShareQuest(req.quest) || !dest->CanAddQuest(quest,false))
                 {Result(receiver,s,req,"not-shareable"); continue;}

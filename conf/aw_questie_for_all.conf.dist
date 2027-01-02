@@ -49,3 +49,7 @@ AWQuestieForAll.CacheExpire = 3600
 
 # QFA.10: request a quest from a verified party bot. none | controlled | all
 AWQuestieForAll.AllowQuestRequestFromBots = controlled
+
+# Bot whispers for final module-executed quest share acceptance or refusal.
+# Applies to Synch and genuine native offers handled by this module.
+AWQuestieForAll.BotsAnnounceQuestShares = 1

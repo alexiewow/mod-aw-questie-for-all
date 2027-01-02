@@ -5,6 +5,9 @@ struct PlayerbotAI
 {
     Player* bot;
     bool quest=false,all=false;
+    std::vector<std::pair<std::string,std::string>> whispers{};
+    bool Whisper(std::string const& text,std::string const& recipient)
+    { whispers.emplace_back(text,recipient); return true; }
     Player* GetBot() { return bot; }
     bool HasStrategy(std::string name,BotState) { return name=="quest"?quest:(name=="accept all quests" && all); }
 };
