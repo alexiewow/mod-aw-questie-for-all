@@ -53,3 +53,7 @@ AWQuestieForAll.AllowQuestRequestFromBots = controlled
 # Bot whispers for final module-executed quest share acceptance or refusal.
 # Applies to Synch and genuine native offers handled by this module.
 AWQuestieForAll.BotsAnnounceQuestShares = 1
+
+# Bot whispers for confirmed module-executed remote quest abandonment.
+# Default: 1 (enabled)
+AWQuestieForAll.BotsAnnounceQuestAbandons = 1

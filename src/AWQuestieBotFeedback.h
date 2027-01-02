@@ -43,4 +43,24 @@ namespace AWQuestie::BotFeedback
         (void)bot; (void)sharer; (void)id; (void)status;
 #endif
     }
+    // Announce only a verified native removal, to the actual requester.
+    inline bool AbandonResult(Player* bot,Player* requester,uint32 id)
+    {
+#if AWQ_PLAYERBOTS_API
+        if (!sConfigMgr->GetOption<bool>("AWQuestieForAll.BotsAnnounceQuestAbandons",true) ||
+            !BotAccess::Verified(bot) || !BotAccess::Ready(requester) || requester->GetSession()->IsHeadless() ||
+            bot==requester) return false;
+        auto* group=bot->GetGroup();
+        if (!group || group!=requester->GetGroup() || group->isRaidGroup() || group->isBGGroup() || group->isBFGroup() ||
+            !group->IsMember(bot->GetGUID()) || !group->IsMember(requester->GetGUID())) return false;
+        auto const* quest=sObjectMgr->GetQuestTemplate(id);
+        auto* ai=sPlayerbotsMgr.GetPlayerbotAI(bot);
+        return ai && ai->GetBot()==bot &&
+            ai->Whisper("Abandoned ["+(quest?quest->GetTitle():std::to_string(id))+"]",requester->GetName());
+#else
+        (void)bot; (void)requester; (void)id;
+        return false;
+#endif
+    }
+
 }

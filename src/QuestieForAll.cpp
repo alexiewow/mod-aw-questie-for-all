@@ -1197,6 +1197,10 @@ namespace
             for (auto const& target:req.targets)
             {
                 auto result=common ? common : RemoveOne(receiver,s,req,target);
+                if (std::string_view(result)=="abandoned" &&
+                    AWQuestie::BotFeedback::AbandonResult(AbandonTarget(receiver,target.guid),receiver,req.quest) && s.version>=3)
+                    SendAW(receiver,AP::WirePrefix(s.version)+"OP_FEEDBACK\t"+std::to_string(s.epoch)+"\t"+
+                        std::to_string(req.operation)+"\t"+std::to_string(req.quest)+"\t"+target.guid+"\twhispered");
                 SendAW(receiver,AP::WirePrefix(s.version)+"OP_RESULT\t"+std::to_string(s.epoch)+"\t"+
                     std::to_string(req.operation)+"\t"+std::to_string(req.quest)+"\t"+target.guid+"\t"+result);
             }

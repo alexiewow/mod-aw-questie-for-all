@@ -1257,3 +1257,14 @@ sharer, not a different bot controller. No whispers during catalogue
 inspection or for human recipients, stale/consumed native offers, or
 quest requests where the human is the acceptor. Set to 0 for quiet
 operation; wire results and native notifications are unaffected.
+
+### QFA.11g — Targeted Share and abandonment feedback
+
+Targeted client Share uses the existing exact Synch edge mask, with one
+quest and only the selected eligible recipients. No broadcast is required.
+`AWQuestieForAll.BotsAnnounceQuestAbandons = 1` (default) sends a real
+Playerbots whisper to the requesting human after confirmed native quest
+removal. Denials, failed removals and replays do not produce success
+whispers. A v3 `OP_FEEDBACK` acknowledgement before the unchanged
+`OP_RESULT` permits updated clients to suppress duplicate success text.
+Older clients remain compatible.

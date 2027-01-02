@@ -300,7 +300,7 @@ inline WorldSessionMgr sessionMgr;
 inline auto* sWorldSessionMgr = &sessionMgr;
 struct Config
 {
-    bool enabled = true, automatic = true, awqp = false, shareOverride=true, shareFeedback=true;
+    bool enabled = true, automatic = true, awqp = false, shareOverride=true, shareFeedback=true, abandonFeedback=true;
     std::string shareMode="strategy", abandonMode="controlled", requestMode="controlled";
     int32 cacheSize=1000, cacheExpire=3600;
     template<class T> T GetOption(char const* key, T fallback) const
@@ -317,6 +317,7 @@ struct Config
             if (std::string_view(key) == "AWQuestieForAll.Protocol.AlexieWoW") return awqp;
             if (std::string_view(key)=="AWQuestieForAll.AllowQuestSharePolicyOverride") return shareOverride;
             if (std::string_view(key)=="AWQuestieForAll.BotsAnnounceQuestShares") return shareFeedback;
+            if (std::string_view(key)=="AWQuestieForAll.BotsAnnounceQuestAbandons") return abandonFeedback;
             return std::string_view(key) == "AWQuestieForAll.Enabled" ? enabled : automatic;
         }
     }
