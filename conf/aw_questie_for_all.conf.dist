@@ -46,3 +46,6 @@ AWQuestieForAll.CacheSize = 1000
 # 0 disables time-based expiry; negative values fall back to the default.
 # Config reload, manual cache clear, and server restart invalidate entries.
 AWQuestieForAll.CacheExpire = 3600
+
+# QFA.10: request a quest from a verified party bot. none | controlled | all
+AWQuestieForAll.AllowQuestRequestFromBots = controlled

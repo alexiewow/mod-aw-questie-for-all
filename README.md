@@ -1130,3 +1130,43 @@ Do not enable AWQuestieProbe and QuestieLog simultaneously on one character.
    request; check configuration reload reflects size and expiry overrides.
 6. Verify v2 fallback via `/awq v2`, `/awq meta <heldQuestId>` and normal
    progress. In-game latency measurements remain an acceptance task.
+
+### QFA.10 — explicit quest management (AWQP v3)
+
+QuestieLog negotiates management with `AWQ\t3\tHELLO\t<nonce>\tMANAGE\t<ask|always|no>`.
+Legacy v1/v2/v3 handshakes, catalogue and metadata batches remain unchanged.
+For negotiated clients, the final member field is the abandonment status:
+0 unknown, 1 eligible, 2 human, 3 not controlled, 4 server disabled,
+5 unavailable. `S<guid>:<quest>=1` announces an eligible quest request
+source in the committed catalogue; its deletion withdraws permission.
+The client renews its human-sharing presence with
+`PRESENCE <nonce> <epoch>` every 15 seconds; the server expires it after
+45 seconds. Human sharing consent is a session setting, not a database grant.
+
+- `AWQuestieForAll.AllowQuestRequestFromBots = controlled` (default),
+  `none` denies bot requests, `all` permits verified live party bots.
+  Invalid values deny requests. Existing `AllowBotQuestAbandon`
+  remains independent.
+- `REQUEST <nonce> <epoch> <operation> <quest> <guid:instance:revision>`
+  identifies exactly one holder. The existing `ABANDON` operation accepts
+  up to four explicitly selected eligible bot holdings. Neither grants
+  permission to mutate a human holder's quest log.
+- Human holders require a compatible active session. Their preference
+  `ask` creates an authenticated `SHARE_OFFER <epoch> <ticket> <quest>
+  <requesterGuid>` and a 30-second consent ticket; `SHARE_REPLY <nonce>
+  <epoch> <ticket> <yes|no>` binds to that holder. `always` approves
+  immediately; `no` denies. Replays, changed scope and stale holdings
+  cannot authorize acceptance. Results are correlated by operation ID.
+- On approval, native quest eligibility and acceptance are used for the
+  exact requester and holder without broadcasting a push or setting a
+  divider. The request must be a normal shareable active quest, on the
+  same map, with available quest-log and inventory capacity; incompatible
+  source-item quests, auto-complete/turn-in-only quests, pending binds and
+  unrelated native share dividers are refused. Native quest acceptance
+  side effects (including PARTY_ACCEPT quests) are unchanged. No automatic
+  retry or optimistic catalogue edits occur.
+
+The adapter test suite covers standalone and Playerbots builds, exact
+instance authorization, policies, human consent, spoofing and replay
+with simulated native acceptance. A real AzerothCore build and in-game
+acceptance/abandonment test are required before merging this stage.

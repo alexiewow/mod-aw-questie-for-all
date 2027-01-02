@@ -1,0 +1,112 @@
+#include "../src/QuestieForAll.cpp"
+#include <cassert>
+#include <iostream>
+
+int main()
+{
+    config.awqp=true; config.automatic=false;
+    WorldSession sa,sb,sc,sd;
+    Player a(1,&sa),b(2,&sb),c(3,&sc),d(4,&sd);
+    sb.headless=true;
+    Group party; party.members={{1,"A"},{2,"B"},{3,"C"},{4,"D"}};
+    a.group=b.group=c.group=d.group=&party;
+    ObjectAccessor::players={{1,&a},{2,&b},{3,&c},{4,&d}};
+    sessionMgr.sessions={{1,&sa},{2,&sb},{3,&sc},{4,&sd}};
+#if AWQ_PLAYERBOTS_API
+    PlayerbotAI bai{&b};
+    PlayerbotMgr owner{&a,{{2,&b}}};
+    playerbotsMgr.ais={{2,&bai}};
+    playerbotsMgr.managers={{1,&owner}};
+#endif
+    for (uint32 id:{62,63,64,65,66,67,68,69})
+    {
+        Quest q; q.id=id; q.questFlags=QUEST_FLAGS_SHARABLE;
+        objectMgr.quests[id]=q;
+        auto* source=id==62 || id==63 || id==69 ? &b : &c;
+        source->quests[id-62]=id; source->status[id]=QUEST_STATUS_INCOMPLETE;
+    }
+    AWStreams streams;
+    auto req=[&](ObjectGuid who,std::string wire)
+    {auto p=AP::Parse(wire); assert(p); AP::Inbox<ObjectGuid>::Push(who,std::move(*p));};
+    auto take=[](WorldSession& s)
+    {std::string out;for(auto const& p:s.packets) out+=p.wire+"\n";s.packets.clear();return out;};
+    auto settle=[&]{for(int i=0;i<5;++i) streams.Poll();};
+    auto has=[](std::string const& data,std::string_view part){return data.find(part)!=std::string::npos;};
+    auto published=[&](WorldSession& s,std::string const& key)
+    {
+        // Full/delta records are framed in the actual stream. The test
+        // collects those frames separately below for exact identity.
+        auto text=take(s); return has(text,key);
+    };
+    assert(!AP::Parse("AWQ\t3\tHELLO\ta\tMANAGE\tinvalid"));
+    assert(!AP::Parse("AWQ\t3\tREQUEST\ta\t1\t1\t62\t2:1:1,3:2:1"));
+    assert(!AP::Parse("AWQ\t3\tSHARE_REPLY\ta\t1\t2\tmaybe"));
+    req(1,"AWQ\t3\tHELLO\ta\tMANAGE\task");
+    req(3,"AWQ\t3\tHELLO\tc\tMANAGE\task");
+    req(4,"AWQ\t3\tHELLO\td"); // old client, no consent protocol
+    settle();
+    auto aw=take(sa); auto cw=take(sc); take(sd);
+    assert(has(aw,"WELCOME\ta\t1") && has(cw,"WELCOME\tc\t2"));
+    // Parse actual published holding token/revision across opaque chunks.
+    auto payload=[](std::string const& wire)
+    {
+        std::string data;std::size_t pos=0;
+        while(pos<wire.size())
+        {
+            auto end=wire.find('\n',pos);
+            auto line=wire.substr(pos,end-pos);
+            if (line.starts_with("AWQ\t3\tCHUNK\t"))
+            {
+                std::size_t at=0;
+                for(int i=0;i<6;++i) at=line.find('\t',at)+1;
+                data+=line.substr(at);
+            }
+            pos=end==std::string::npos?wire.size():end+1;
+        }
+        return data;
+    };
+    auto data=payload(aw);
+    auto target=[&](unsigned guid,unsigned id)
+    {
+        auto key="Q"+std::to_string(guid)+":"+std::to_string(id)+"=";
+        auto at=data.find(key); assert(at!=std::string::npos);
+        at+=key.size();auto e=data.find(',',at); auto e2=data.find(',',e+1);
+        return std::to_string(guid)+":"+data.substr(at,e-at)+":"+data.substr(e+1,e2-e-1);
+    };
+    auto ask=[&](unsigned op,unsigned id,unsigned guid)
+    {req(1,"AWQ\t3\tREQUEST\ta\t1\t"+std::to_string(op)+"\t"+std::to_string(id)+"\t"+target(guid,id));settle();return take(sa);};
+    assert(has(data,"S3:64=1") && has(data,"M3=33,1,H,1,2"));
+#if AWQ_PLAYERBOTS_API
+    assert(has(data,"S2:62=1") && has(data,"M2=32,1,B,1,1"));
+    assert(has(ask(1,62,2),"\taccepted") && a.status.contains(62) && sa.acceptCalls==1);
+    assert(has(ask(1,62,2),"\treplay") && sa.acceptCalls==1);
+    a.divider=99;
+    assert(has(ask(2,63,2),"\tbusy") && a.divider==99 && !a.status.contains(63)); a.divider=0;
+    config.requestMode="none";
+    assert(has(ask(3,63,2),"\tpolicy-denied") && !a.status.contains(63));
+    config.requestMode="controlled";
+#else
+    assert(!has(data,"S2:62=1"));
+    assert(has(ask(1,62,2),"\tnot-playerbot") && !a.status.contains(62));
+#endif
+    assert(has(ask(4,64,3),"\tpending"));
+    assert(published(sc,"SHARE_OFFER\t2\t1\t64\t1") && !a.status.contains(64));
+    req(4,"AWQ\t3\tSHARE_REPLY\td\t3\t1\tyes");settle();assert(!a.status.contains(64));
+    req(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t1\tno");settle();
+    assert(published(sa,"\tdeclined") && !a.status.contains(64));
+    assert(has(ask(5,65,3),"\tpending"));take(sc);
+    req(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t2\tyes");settle();
+    assert(published(sa,"\taccepted") && a.status.contains(65));
+    req(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t2\tyes");settle();assert(!published(sa,"\taccepted"));
+    req(3,"AWQ\t3\tHELLO\tc2\tMANAGE\talways");settle();take(sa);take(sc);
+    assert(has(ask(6,66,3),"\taccepted") && a.status.contains(66) && !published(sc,"SHARE_OFFER"));
+    req(3,"AWQ\t3\tHELLO\tc3\tMANAGE\tno");settle();take(sa);
+    assert(has(ask(7,67,3),"\tsharing-disabled") && !a.status.contains(67));
+    req(3,"AWQ\t3\tHELLO\tc4\tMANAGE\task");settle();take(sa);take(sc);
+    assert(has(ask(8,68,3),"\tpending"));take(sc);
+    // Changing the holder's session/consent while the prompt is open
+    // invalidates that ticket, even if the original quest is still held.
+    req(3,"AWQ\t3\tHELLO\tc5\tMANAGE\tno");settle();
+    assert(published(sa,"\tstale-scope") && !a.status.contains(68));
+    std::cout<<"QFA.10 management adapter: bot policy, native busy, exact operation, human ask/always/no, spoof, decline, replay and consent invalidation passed\n";
+}

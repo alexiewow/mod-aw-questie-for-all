@@ -31,6 +31,10 @@ build_run
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/awqp-v3-adapter.cpp.in" -o "$tmp/awqp-v3-adapter"
 "$tmp/awqp-v3-adapter"
 
+# QFA.10 human management without Playerbots
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/management-adapter.cpp.in" -o "$tmp/management-standalone"
+"$tmp/management-standalone"
+
 # QFA.7 standalone path and optional Playerbots adapter.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-standalone"
 "$tmp/abandon-standalone"
@@ -38,3 +42,5 @@ sed 's/AWQuestieProbeCore.h/AWQuestieTestCore.h/' "$module/tests/stubs/AWQuestie
 for header in PlayerbotAI PlayerbotMgr; do printf '#include "AWQuestieShareTestPlayerbots.h"\n' > "$tmp/$header.h"; done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-playerbots"
 "$tmp/abandon-playerbots"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/management-adapter.cpp.in" -o "$tmp/management-playerbots"
+"$tmp/management-playerbots"

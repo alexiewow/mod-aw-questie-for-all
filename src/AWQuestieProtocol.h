@@ -21,7 +21,7 @@ namespace AWQuestie::Protocol
     inline constexpr std::string_view Prefix = "AWQ\t1\t";
     inline std::string WirePrefix(unsigned version)
     { return version == 3 ? "AWQ\t3\t" : version == 2 ? "AWQ\t2\t" : std::string(Prefix); }
-    enum class RequestType { Hello, Resync, Meta, Policy, Abandon, MetaBatch };
+    enum class RequestType { Hello, Resync, Meta, Policy, Abandon, MetaBatch, QuestRequest, ShareReply, Presence };
     struct AbandonTarget
     {
         std::string guid;
@@ -48,6 +48,7 @@ namespace AWQuestie::Protocol
         }
         return fields.size()==count ? std::optional(std::move(fields)) : std::nullopt;
     }
+    enum class HumanShare { No, Ask, Always };
     struct Request
     {
         RequestType type;
@@ -62,6 +63,9 @@ namespace AWQuestie::Protocol
         // META_BATCH is a read, correlated separately from operation IDs.
         bool partyOnly=false;
         std::vector<std::uint32_t> ids{};
+        bool questManagement=false;
+        HumanShare humanShare=HumanShare::No;
+        bool approved=false;
     };
     inline bool IsHandshake(RequestType type)
     { return type==RequestType::Hello || type==RequestType::Resync; }
@@ -69,8 +73,9 @@ namespace AWQuestie::Protocol
     // operation. Handshake supersedes it; the old epoch becomes unusable.
     inline bool KeepPending(Request const& old, Request const& incoming)
     {
+        if (incoming.type==RequestType::Presence && old.type!=RequestType::Presence) return true;
         if (IsHandshake(old.type) && !IsHandshake(incoming.type)) return true;
-        if (old.type==RequestType::Abandon && !IsHandshake(incoming.type)) return true;
+        if ((old.type==RequestType::Abandon || old.type==RequestType::QuestRequest || old.type==RequestType::ShareReply) && !IsHandshake(incoming.type)) return true;
         return old.type==RequestType::Policy && (incoming.type==RequestType::Meta || incoming.type==RequestType::MetaBatch);
     }
     inline std::optional<Request> Parse(std::string_view msg)
@@ -86,8 +91,25 @@ namespace AWQuestie::Protocol
         else if (version == 3 && msg.starts_with("META_BATCH\t")) { type = RequestType::MetaBatch; msg.remove_prefix(11); }
         else if (version >= 2 && msg.starts_with("POLICY\t")) { type = RequestType::Policy; msg.remove_prefix(7); }
         else if (version >= 2 && msg.starts_with("ABANDON\t")) { type = RequestType::Abandon; msg.remove_prefix(8); }
+        else if (version==3 && msg.starts_with("REQUEST\t")) { type=RequestType::QuestRequest; msg.remove_prefix(8); }
+        else if (version==3 && msg.starts_with("SHARE_REPLY\t")) { type=RequestType::ShareReply; msg.remove_prefix(12); }
+        else if (version==3 && msg.starts_with("PRESENCE\t")) { type=RequestType::Presence; msg.remove_prefix(9); }
         else return {};
-        bool management=false;
+        bool management=false,questManagement=false,approved=false;
+        HumanShare humanShare=HumanShare::No;
+        if (version==3 && type==RequestType::Hello)
+        {
+            auto fields=Fields(msg,'\t',3);
+            if (fields && (*fields)[1]=="MANAGE")
+            {
+                auto mode=(*fields)[2];
+                if (mode=="ask") humanShare=HumanShare::Ask;
+                else if (mode=="always") humanShare=HumanShare::Always;
+                else if (mode!="no") return {};
+                management=questManagement=true;
+                msg=(*fields)[0];
+            }
+        }
         // Opt in to capability-bearing catalogue rows. Older v2 clients
         // continue to receive the existing zero capability mask.
         if (version>=2 && type==RequestType::Hello && msg.ends_with("\tABANDON"))
@@ -124,7 +146,7 @@ namespace AWQuestie::Protocol
             if (!Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation)) return {};
             msg=(*fields)[0];
         }
-        if (type==RequestType::Abandon)
+        if (type==RequestType::Abandon || type==RequestType::QuestRequest)
         {
             auto fields=Fields(msg,'\t',5);
             if (!fields) return {};
@@ -149,6 +171,21 @@ namespace AWQuestie::Protocol
                 if (sep==std::string_view::npos) break;
                 rest.remove_prefix(sep+1);
             }
+            if (type==RequestType::QuestRequest && targets.size()!=1) return {};
+            msg=(*fields)[0];
+        }
+        if (type==RequestType::Presence)
+        {
+            auto fields=Fields(msg,'\t',2);
+            if (!fields || !Decimal((*fields)[1],epoch)) return {};
+            msg=(*fields)[0];
+        }
+        if (type==RequestType::ShareReply)
+        {
+            auto fields=Fields(msg,'\t',4);
+            if (!fields || !Decimal((*fields)[1],epoch) || !Decimal((*fields)[2],operation) ||
+                ((*fields)[3]!="yes" && (*fields)[3]!="no")) return {};
+            approved=(*fields)[3]=="yes";
             msg=(*fields)[0];
         }
         Sharing::Mode policy=Sharing::Mode::Default;
@@ -175,6 +212,7 @@ namespace AWQuestie::Protocol
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_')) return {};
         Request req{type, std::string(msg), version, quest, policy, epoch, operation, std::move(targets), management};
+        req.questManagement=questManagement; req.humanShare=humanShare; req.approved=approved;
         req.partyOnly=partyOnly;
         req.ids=std::move(ids);
         return req;
