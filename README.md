@@ -1170,3 +1170,49 @@ The adapter test suite covers standalone and Playerbots builds, exact
 instance authorization, policies, human consent, spoofing and replay
 with simulated native acceptance. A real AzerothCore build and in-game
 acceptance/abandonment test are required before merging this stage.
+
+### QFA.11 — bounded party Synch
+
+A QFA.11 client opts in with `AWQ\t3\tHELLO\t<nonce>\tMANAGE2\t<ask|always|no>`.
+The WELCOME suffix `SYNCH` acknowledges that capability. Existing MANAGE
+and legacy catalogue clients receive their previous record formats.
+
+For this capability, `Y<guid>:<quest>=1` advertises an eligible outgoing
+share to a live missing recipient, alongside the existing `S` request
+sources. A Synch request is one packet:
+
+```
+AWQ\t3\tSYNCH\t<nonce>\t<epoch>\t<operation>\t<catalogue-sequence>\t<hex-mask>
+```
+
+The mask addresses lexically sorted S/Y edges in the committed snapshot,
+low bit first in each hex digit. At most 200 edges require 50 hex digits.
+The server rejects uncommitted or stale scope/sequence, invalid padding,
+duplicate request sources for a quest, replay, and concurrent mutation.
+Selected source instances are captured and checked again before mutation.
+No arbitrary quest/target IDs or unselected recipients enter the batch.
+
+Outgoing verified bots are subject to the existing effective
+`BotsAutoAcceptQuests` strategy/all/no and controller override policy.
+Incoming bot requests use `AllowQuestRequestFromBots`. Human recipients
+(including non-addon clients) receive individual native share offers;
+human sources use QFA.10 ask/always/no. Native human offers are issued
+one at a time in a batch, waiting for a real response for at most 30
+seconds; a timed-out native divider is never overwritten or cleared by
+the module. A human may still accept that outstanding native offer later.
+Unrelated busy dividers are refused. Native eligibility, quest capacity,
+source-item restrictions and consent remain authoritative. PARTY_ACCEPT
+quests are excluded from Synch because native acceptance can prompt
+unselected party members; single-quest operations remain unchanged.
+
+The world loop processes up to eight actions per recipient per poll,
+under the existing global budget; each batch has a five-minute lifetime.
+Results are `SYNCH_RESULT <epoch> <operation> <edge> <status>` (pending
+or final), followed by `SYNCH_DONE <epoch> <operation> <status>`.
+No optimistic progress edits, automatic mutation retries or upstream
+patches. Scope change cancels remaining work; already accepted quests
+are not rolled back. Expired/declined/busy outcomes are not reattempted.
+
+QFA.11 tests cover actual serialized selections and exact results in
+standalone and Playerbots simulations. Real AzerothCore compilation and
+live bot/human tests remain required before merging.

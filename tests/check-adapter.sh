@@ -5,7 +5,7 @@ module=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp "$module/tests/stubs/AWQuestieTestCore.h.in" "$tmp/AWQuestieTestCore.h"
-for header in Chat ChatCommand Config DBCStores ReputationMgr Group Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr QuestPackets CommandScript WorldScript PlayerScript; do
+for header in Chat ChatCommand Config DBCStores ReputationMgr Group GossipDef Log ObjectAccessor ObjectMgr Player QuestDef ScriptMgr World WorldPacket WorldSession WorldSessionMgr QuestPackets CommandScript WorldScript PlayerScript; do
     printf '#include "AWQuestieTestCore.h"\n' > "$tmp/$header.h"
 done
 build_run() {
@@ -34,6 +34,8 @@ build_run
 # QFA.10 human management without Playerbots
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/management-adapter.cpp.in" -o "$tmp/management-standalone"
 "$tmp/management-standalone"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/synch-adapter.cpp.in" -o "$tmp/synch-standalone"
+"$tmp/synch-standalone"
 
 # QFA.7 standalone path and optional Playerbots adapter.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/abandon-adapter.cpp.in" -o "$tmp/abandon-standalone"
@@ -44,3 +46,5 @@ for header in PlayerbotAI PlayerbotMgr; do printf '#include "AWQuestieShareTestP
 "$tmp/abandon-playerbots"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/management-adapter.cpp.in" -o "$tmp/management-playerbots"
 "$tmp/management-playerbots"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I"$tmp" -x c++ "$module/tests/synch-adapter.cpp.in" -o "$tmp/synch-playerbots"
+"$tmp/synch-playerbots"
