@@ -96,26 +96,28 @@ int main()
     auto bits=mask(selection); auto before=seq;
     assert(send(1,before+1,bits).find("stale-plan")!=std::string::npos);
     auto firstResult=send(2,seq,bits);
-    assert(c.menu.offers==1 && c.menu.lastQuest==60 && c.divider==1 && !InLog(&c,60));
-    assert(d.menu.offers==0 && !InLog(&a,63));
+    // Consent is the first interactive step, after all unattended transfers.
+    assert(c.menu.offers==0 && d.menu.offers==0 && !InLog(&a,63));
+    assert(firstResult.find("S3:63\tpending")!=std::string::npos);
 #if AWQ_PLAYERBOTS_API
-    assert(InLog(&b,60) && !InLog(&b,61) && sb.acceptCalls==1);
-    assert(firstResult.find("Y2:60\taccepted")!=std::string::npos);
+    assert(InLog(&b,60) && !InLog(&b,61) && sb.acceptCalls==1 && InLog(&a,62));
+    assert(firstResult.find("Y2:60\taccepted")!=std::string::npos && firstResult.find("S2:62\taccepted")!=std::string::npos);
     assert(bai.whispers.size()==1 && bai.whispers[0].first=="Accepted [Quest 60]" && bai.whispers[0].second=="1");
 #endif
-    // Human accepts native offer, then another human declines theirs.
-    c.quests[0]=60;c.status[60]=QUEST_STATUS_INCOMPLETE;c.divider=0;
-    settle();auto second=collect();
-    assert(second.find("Y3:60\taccepted")!=std::string::npos);
-    assert(d.menu.offers==1 && d.menu.lastQuest==61 && d.divider==1 && !InLog(&d,61));
-    d.divider=0;settle();auto third=collect();
-    assert(third.find("Y4:61\tdeclined")!=std::string::npos);
-    assert(third.find("S3:63\tpending")!=std::string::npos && !InLog(&a,63));
     bool offer=false;
     for(auto const& p:sc.packets) if(p.wire.find("SHARE_OFFER\t2\t1\t63\t1")!=std::string::npos)offer=true;
     assert(offer);
-    push(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t1\tyes");settle();auto done=collect();
-    assert(done.find("S3:63\taccepted")!=std::string::npos && done.find("SYNCH_DONE\t1\t2\tdone")!=std::string::npos);
+    push(3,"AWQ\t3\tSHARE_REPLY\tc\t2\t1\tyes");settle();auto second=collect();
+    assert(second.find("S3:63\taccepted")!=std::string::npos);
+    assert(c.menu.offers==1 && c.menu.lastQuest==60 && c.divider==1 && !InLog(&c,60));
+    assert(d.menu.offers==0);
+    // Native offers still require human acceptance and remain serialized.
+    c.quests[0]=60;c.status[60]=QUEST_STATUS_INCOMPLETE;c.divider=0;
+    settle();auto third=collect();
+    assert(third.find("Y3:60\taccepted")!=std::string::npos);
+    assert(d.menu.offers==1 && d.menu.lastQuest==61 && d.divider==1 && !InLog(&d,61));
+    d.divider=0;settle();auto done=collect();
+    assert(done.find("Y4:61\tdeclined")!=std::string::npos && done.find("SYNCH_DONE\t1\t2\tdone")!=std::string::npos);
     assert(InLog(&a,63) && !InLog(&a,64) && !InLog(&c,61) && !InLog(&d,60));
 #if AWQ_PLAYERBOTS_API
     assert(InLog(&a,62));
@@ -214,7 +216,7 @@ int main()
     std::set<std::string> meshWanted={"X4:71"};
 #if AWQ_PLAYERBOTS_API
     assert(rows.at("X1:70")=="from-2" && rows.at("X5:70")=="from-2" && rows.at("X5:71")=="from-3");
-    meshWanted={"X1:70","X5:70","X4:71","X5:71"};
+    meshWanted={"X1:70","X5:70","X4:70","X4:71","X5:71"};
 #endif
     std::string meshMask; unsigned mn=0,mv=0;
     for (auto const& [key,value]:rows)
@@ -232,22 +234,38 @@ int main()
     assert(meshStart.find("X5:70\taccepted")!=std::string::npos);
 #endif
     assert(!InLog(&d,71) && !d.divider);
+    // Bot recipient requiring consent is prioritized before native human prompts.
+#if AWQ_PLAYERBOTS_API
+    assert(meshStart.find("X5:71\tpending")!=std::string::npos);
+    assert(!InLog(&e,71)); // source has not consented yet
+    bool botOffer=false;
+    for(auto const& p:sc.packets) if(p.wire.find("MESH_OFFER\t2\t1\t71\t5")!=std::string::npos)botOffer=true;
+    assert(botOffer);
+    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t1\tyes"); meshSettle(); auto afterConsent=collect();
+    assert(InLog(&e,71) && afterConsent.find("X5:71\taccepted")!=std::string::npos);
+    assert(d.divider==2 && d.menu.lastQuest==70 && !InLog(&d,70));
+    // Shooter-like native-only recipient leaves the offer open: bots already
+    // acquired all their selected quests, including later sorted quest 71.
+    meshSettle(); auto waiting=collect();
+    assert(InLog(&e,70) && InLog(&e,71) && !InLog(&d,70) && d.divider==2);
+    assert(waiting.find("SYNCH_DONE")==std::string::npos);
+    d.divider=0; meshSettle(); auto meshHuman=collect();
+    assert(meshHuman.find("X4:70\tdeclined")!=std::string::npos);
+    assert(meshHuman.find("X4:71\tpending")!=std::string::npos);
+    std::string humanTicket="2";
+#else
     assert(meshStart.find("X4:71\tpending")!=std::string::npos);
-    // Third-party source explicitly consents to the named recipient.
+    std::string humanTicket="1";
+#endif
+    // Third-party source explicitly consents to named human recipient.
     bool meshOffer=false;
-    for(auto const& p:sc.packets) if(p.wire.find("MESH_OFFER\t2\t1\t71\t4")!=std::string::npos)meshOffer=true;
+    for(auto const& p:sc.packets) if(p.wire.find("MESH_OFFER\t2\t"+humanTicket+"\t71\t4")!=std::string::npos)meshOffer=true;
     assert(meshOffer);
-    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t1\tyes"); meshSettle(); collect();
-    assert(d.divider==3 && !InLog(&d,71)); // human recipient still chooses
+    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t"+humanTicket+"\tyes"); meshSettle(); collect();
+    assert(d.divider==3 && !InLog(&d,71));
     d.quests[0]=71; d.status[71]=QUEST_STATUS_INCOMPLETE; d.divider=0;
     meshSettle(); auto meshResult=collect();
     assert(meshResult.find("X4:71\taccepted")!=std::string::npos);
-#if AWQ_PLAYERBOTS_API
-    assert(!InLog(&e,71)); // separate human-source consent for second recipient
-    assert(meshResult.find("X5:71\tpending")!=std::string::npos);
-    push(3,"AWQ\t3\tSHARE_REPLY\th\t2\t2\tyes"); meshSettle(); meshResult=collect();
-    assert(InLog(&e,71) && meshResult.find("X5:71\taccepted")!=std::string::npos);
-#endif
     assert(meshResult.find("SYNCH_DONE\t1\t1\tdone")!=std::string::npos);
     assert(!InLog(&a,71) && !InLog(&b,71)); // unselected missing edges untouched
     std::cout<<"QFA.12 mesh: party-only quest fan-out, exact recipients, source consent, native human acceptance passed\n";

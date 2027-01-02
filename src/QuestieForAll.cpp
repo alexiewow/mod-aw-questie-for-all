@@ -1025,9 +1025,24 @@ namespace
                 tasks.push_back({outgoing,std::move(action),holder,dest->GetGUID()});
             }
             if (tasks.empty()) {reject("invalid-selection"); return;}
-            // Outgoing first, as displayed; request sources are explicitly
-            // selected, never substituted. No unselected party broadcast.
-            std::stable_sort(tasks.begin(),tasks.end(),[](auto const& a,auto const& b){
+            // Complete unattended transfers first. Native human offers are
+            // serialized (one divider per recipient), but must never delay
+            // unrelated bot acceptances or already-authorized requests.
+            // A remote human holder's Ask consent remains necessary.
+            auto priority=[&](SynchTask const& task)
+            {
+                auto const& action=task.request;
+                auto const& guid=action.targets.front().guid;
+                auto* dest=task.outgoing?AbandonTarget(receiver,guid):receiver;
+                auto* source=action.mesh?AbandonTarget(receiver,action.meshSource):
+                    task.outgoing?receiver:AbandonTarget(receiver,guid);
+                if (dest!=receiver && Human(dest)) return 2;
+                if (source!=receiver && Human(source) && HumanPreference(source)==AP::HumanShare::Ask) return 1;
+                return 0;
+            };
+            std::stable_sort(tasks.begin(),tasks.end(),[&](auto const& a,auto const& b){
+                auto pa=priority(a),pb=priority(b);
+                if (pa!=pb) return pa<pb;
                 if (a.outgoing!=b.outgoing) return a.outgoing>b.outgoing;
                 auto const* qa=sObjectMgr->GetQuestTemplate(a.request.quest);
                 auto const* qb=sObjectMgr->GetQuestTemplate(b.request.quest);

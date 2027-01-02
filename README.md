@@ -1289,3 +1289,17 @@ share offer and are never auto-accepted. The same native accept handler,
 instance checks, scoped job bounds and no-retry behaviour apply.
 Bot recipient feedback is sent to the human who initiated the mesh.
 The native map/interaction restrictions remain unchanged in this stage.
+
+### QFA.12a — Unattended Synch transfers first
+
+The confirmed set of exact edges is unchanged, but execution gives
+unattended transfers priority over human-source Ask consent, and
+both priority over native human-recipient offers. Within each phase
+the existing quest ordering is retained. A native-only human can
+leave their share dialogue unanswered without delaying eligible
+automatic bot acceptances or already-authorized personal requests.
+A bot transfer that needs a human holder's consent still waits for
+that consent. Human offers are still serialized, never auto-accepted,
+and the existing timeout, scope and native-divider checks remain.
+This is a server-only scheduling change; no new wire capability or
+QuestieLog version is required.
